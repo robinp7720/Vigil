@@ -119,8 +119,8 @@ pub fn toast_origin(
 
 /// Keeps the window's input region equal to the given window-coordinate shapes.
 ///
-/// Applied during every frame-clock paint so the region lands in the same commit as the
-/// pixels, and GTK's own allocation-time resets are overwritten.
+/// Update after allocation and before GDK paints. A stage shown without animation
+/// may paint only once, so its first buffer must already carry the clickable region.
 pub fn track_input(window: &gtk::ApplicationWindow, shapes: impl Fn() -> Vec<MorphRect> + 'static) {
     let shapes = std::rc::Rc::new(shapes);
     window.connect_realize(move |window| {
@@ -133,13 +133,12 @@ pub fn track_input(window: &gtk::ApplicationWindow, shapes: impl Fn() -> Vec<Mor
         };
         let window = window.downgrade();
         let shapes = shapes.clone();
-        clock.connect_paint(move |_| {
-            let Some(window) = window.upgrade() else {
-                return;
-            };
-            let Some(surface) = window.surface() else {
-                return;
-            };
+        // A transform can move a shape on a draw-only frame without resizing its widget.
+        clock.connect_before_paint(|clock| clock.request_phase(gtk::gdk::FrameClockPhase::LAYOUT));
+        // Run after GTK's layout handlers have allocated the children.
+        clock.connect_local("layout", true, move |_| {
+            let window = window.upgrade()?;
+            let surface = window.surface()?;
             let region = cairo::Region::create();
             for shape in shapes() {
                 let rectangle = cairo::RectangleInt::new(
@@ -151,6 +150,7 @@ pub fn track_input(window: &gtk::ApplicationWindow, shapes: impl Fn() -> Vec<Mor
                 let _ = region.union_rectangle(&rectangle);
             }
             surface.set_input_region(&region);
+            None
         });
     });
 }
@@ -158,6 +158,53 @@ pub fn track_input(window: &gtk::ApplicationWindow, shapes: impl Fn() -> Vec<Mor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display; run separately with --ignored"]
+    fn static_stage_sets_its_input_region_before_the_first_draw() {
+        use std::{
+            cell::Cell,
+            rc::Rc,
+            time::{Duration, Instant},
+        };
+
+        gtk::init().expect("GTK display");
+        let window = gtk::ApplicationWindow::builder().decorated(false).build();
+        let card = gtk::DrawingArea::new();
+        card.set_size_request(120, 60);
+        window.set_child(Some(&card));
+
+        let input_size = Rc::new(Cell::new((0, 0)));
+        track_input(&window, {
+            let card = card.clone();
+            let input_size = input_size.clone();
+            move || {
+                let (w, h) = (card.width(), card.height());
+                input_size.set((w, h));
+                vec![MorphRect::new(0.0, 0.0, w as f32, h as f32)]
+            }
+        });
+        let first_draw = Rc::new(Cell::new(None));
+        card.set_draw_func({
+            let first_draw = first_draw.clone();
+            move |_, _, width, height| {
+                if first_draw.get().is_none() {
+                    first_draw.set(Some((input_size.get(), (width, height))));
+                }
+            }
+        });
+        window.present();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while first_draw.get().is_none() && Instant::now() < deadline {
+            gtk::glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        window.close();
+
+        let (input, drawn) = first_draw.get().expect("stage rendered a frame");
+        assert!(drawn.0 > 0 && drawn.1 > 0);
+        assert_eq!(input, drawn);
+    }
 
     #[test]
     fn custom_geometry_keeps_origins_and_short_output_bounds_aligned() {
