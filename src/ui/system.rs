@@ -442,10 +442,8 @@ fn notification_button(snapshot: &BarSnapshot) -> SystemButtonSpec {
         id: SystemModuleId::Notifications,
         icon_name: if state.dnd {
             "notifications-disabled-symbolic".to_string()
-        } else if state.unread_count > 0 {
-            "preferences-system-notifications-symbolic".to_string()
         } else {
-            "notifications-symbolic".to_string()
+            "preferences-system-notifications-symbolic".to_string()
         },
         label: (state.unread_count > 0).then(|| state.unread_count.to_string()),
         tooltip: if state.dnd {
