@@ -127,7 +127,7 @@ pub(super) fn network_page() -> NetworkPage {
     let traffic_root = gtk::Box::new(gtk::Orientation::Vertical, 7);
     traffic_root.add_css_class("network-traffic");
     let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let title = section_eyebrow("LIVE TRAFFIC");
+    let title = section_eyebrow("Network traffic");
     title.set_hexpand(true);
     let interface = gtk::Label::new(None);
     interface.add_css_class("network-interface");
@@ -460,14 +460,14 @@ pub(super) fn update_bluetooth_page(
         .filter(|device| !device.paired && !device.connected)
         .cloned()
         .collect::<Vec<_>>();
-    append_bluetooth_section(&page.list, "CONNECTED", &connected, sender.clone());
-    append_bluetooth_section(&page.list, "SAVED DEVICES", &saved, sender.clone());
+    append_bluetooth_section(&page.list, "Connected", &connected, sender.clone());
+    append_bluetooth_section(&page.list, "Saved devices", &saved, sender.clone());
     if !nearby.is_empty() {
-        append_bluetooth_section(&page.list, "NEARBY", &nearby, sender);
+        append_bluetooth_section(&page.list, "Nearby", &nearby, sender);
     } else {
         let heading = gtk::Box::new(gtk::Orientation::Horizontal, 7);
         heading.add_css_class("bluetooth-section-heading");
-        let label = section_eyebrow("NEARBY");
+        let label = section_eyebrow("Nearby");
         label.set_hexpand(true);
         heading.append(&label);
         if spec.discovering {
@@ -635,7 +635,7 @@ pub(super) fn bluetooth_pairing_prompt(
 ) -> gtk::Box {
     let card = gtk::Box::new(gtk::Orientation::Vertical, 10);
     card.add_css_class("bluetooth-pairing-card");
-    let eyebrow = section_eyebrow("PAIRING REQUEST");
+    let eyebrow = section_eyebrow("Pairing request");
     let title = gtk::Label::new(Some(&prompt.device_name));
     title.add_css_class("bluetooth-pairing-title");
     title.set_xalign(0.0);

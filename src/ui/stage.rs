@@ -36,12 +36,6 @@ pub fn panel_top_in_stage() -> i32 {
     BAR_HEIGHT + style().surface_margin
 }
 
-/// Available content height after native margins, including shadow clearance.
-pub fn panel_available_height(monitor_height: i32) -> i32 {
-    (monitor_height - style().surface_margin - panel_top_in_stage() - style().panel_bottom_margin)
-        .max(1)
-}
-
 pub fn toast_top_in_stage(fullscreen: bool) -> i32 {
     if fullscreen {
         TOAST_STAGE_PAD
@@ -207,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_geometry_keeps_origins_and_short_output_bounds_aligned() {
+    fn attached_panel_starts_directly_below_the_bar() {
         let defaults = style();
         let mut attached = defaults;
         attached.surface_margin = 0;
@@ -218,10 +212,8 @@ mod tests {
             bar_to_monitor(MorphRect::new(100.0, 4.0, 30.0, 28.0)),
             MorphRect::new(100.0, 4.0, 30.0, 28.0)
         );
-        assert_eq!(panel_available_height(800), 756);
-        assert_eq!(panel_available_height(20), 1);
+        assert_eq!(panel_top_in_stage(), BAR_HEIGHT);
         configure(defaults);
-        assert_eq!(panel_available_height(800), 714);
     }
 
     #[test]

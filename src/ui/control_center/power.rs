@@ -306,7 +306,7 @@ pub(super) fn power_page() -> PowerPage {
     hero.append(&text);
     root.append(&hero);
 
-    root.append(&section_eyebrow("PROFILE"));
+    root.append(&section_eyebrow("Power profile"));
     let switcher = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     switcher.add_css_class("power-profile-switcher");
     switcher.set_homogeneous(true);
@@ -338,7 +338,7 @@ pub(super) fn power_page() -> PowerPage {
     profile_note.set_wrap(true);
     root.append(&profile_note);
 
-    let stats_eyebrow = section_eyebrow("RIGHT NOW");
+    let stats_eyebrow = section_eyebrow("Battery details");
     root.append(&stats_eyebrow);
     let stats = gtk::FlowBox::new();
     stats.add_css_class("power-stats");

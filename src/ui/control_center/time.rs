@@ -141,7 +141,7 @@ pub(super) fn build_time_page(
 
     let timers_view = gtk::Box::new(gtk::Orientation::Vertical, 9);
     timers_view.add_css_class("time-timers-view");
-    timers_view.append(&section_eyebrow("QUICK START"));
+    timers_view.append(&section_eyebrow("Quick start"));
     let presets = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     presets.add_css_class("timer-presets");
     presets.set_homogeneous(true);
@@ -167,7 +167,7 @@ pub(super) fn build_time_page(
         presets.append(&button);
     }
     timers_view.append(&presets);
-    timers_view.append(&section_eyebrow("CUSTOM TIMER"));
+    timers_view.append(&section_eyebrow("Custom timer"));
     let composer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     composer.add_css_class("timer-composer");
     let timer_label = gtk::Entry::new();

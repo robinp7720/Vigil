@@ -102,22 +102,6 @@ impl ControlCenterFocus {
         }
     }
 
-    fn subtitle(self) -> &'static str {
-        match self {
-            Self::Overview => "System overview",
-            Self::Keyboard => "Input layout",
-            Self::Resources => "CPU and memory",
-            Self::Storage => "Local filesystem usage",
-            Self::AiUsage => "Codex & Claude Code",
-            Self::Network => "Connectivity",
-            Self::Bluetooth => "Devices and discovery",
-            Self::Audio => "Volume and playback",
-            Self::Power => "Performance and energy",
-            Self::Clock => "Calendar and timers",
-            Self::Notifications => "Recent alerts and actions",
-        }
-    }
-
     pub fn luma_query(self) -> &'static str {
         match self {
             Self::Overview => "system",
@@ -628,7 +612,6 @@ struct NavigationUi {
     stack: gtk::Stack,
     back_button: gtk::Button,
     title: gtk::Label,
-    subtitle: gtk::Label,
     footer_label: gtk::Label,
     footer: gtk::Button,
     error_slot: gtk::Box,
@@ -662,7 +645,6 @@ impl NavigationUi {
         self.page_morph.cancel();
         self.heading_morph.cancel();
         self.title.set_label(page.title());
-        self.subtitle.set_label(page.subtitle());
         self.back_button
             .set_visible(page != ControlCenterFocus::Overview);
         self.footer_label
@@ -685,13 +667,11 @@ impl NavigationUi {
             self.page_morph.cancel();
             self.heading_morph.cancel();
             self.title.set_label(page.title());
-            self.subtitle.set_label(page.subtitle());
         } else {
             self.return_origin.set(None);
             self.page_morph.crossfade(show);
             self.heading_morph.crossfade(|| {
                 self.title.set_label(page.title());
-                self.subtitle.set_label(page.subtitle());
             });
         }
         self.back_button
@@ -1060,7 +1040,6 @@ pub struct ControlCenterView {
     window: gtk::ApplicationWindow,
     stage_box: gtk::Box,
     panel_morph: MorphBin,
-    panel_scroll: gtk::ScrolledWindow,
     motion: Rc<ControlCenterMotion>,
     current: Rc<RefCell<ControlCenterSpec>>,
     navigation: NavigationUi,
@@ -1105,7 +1084,7 @@ pub struct ControlCenterView {
     memory_gauge: MetricGauge,
     time_page: TimePage,
     timer_widgets: RefCell<TimerWidgets>,
-    clock_label: gtk::Label,
+    header_date: gtk::Label,
     errors: Rc<RefCell<ControlCenterErrors>>,
     suppress_controls: Rc<Cell<bool>>,
     bluetooth_discovery_active: Rc<Cell<bool>>,
@@ -1113,6 +1092,7 @@ pub struct ControlCenterView {
     notification_list: gtk::Box,
     notification_rows: RefCell<BTreeMap<u32, (Notification, NotificationRow)>>,
     notification_empty: gtk::Label,
+    clear_notifications: gtk::Button,
     notification_dnd: gtk::Switch,
     notification_control: Option<NotificationControl>,
 }
@@ -1189,28 +1169,20 @@ impl ControlCenterView {
         header.add_css_class("control-header");
         let back_button = icon_button("go-previous-symbolic", "Back to overview");
         back_button.add_css_class("control-back");
-        let heading_text = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        heading_text.set_hexpand(true);
         let title = gtk::Label::new(Some(ControlCenterFocus::Overview.title()));
         title.add_css_class("control-center-title");
         title.set_xalign(0.0);
-        let subtitle = gtk::Label::new(Some(ControlCenterFocus::Overview.subtitle()));
-        subtitle.add_css_class("supporting-text");
-        subtitle.set_xalign(0.0);
-        heading_text.append(&title);
-        heading_text.append(&subtitle);
-        let clock = gtk::Label::new(Some(&spec.clock));
-        clock.add_css_class("control-center-clock");
-        let close_button = gtk::Button::with_label("×");
-        close_button.set_tooltip_text(Some("Close quick settings"));
-        close_button.set_has_frame(false);
+        let header_date = gtk::Label::new(None);
+        header_date.add_css_class("supporting-text");
+        header_date.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let close_button = icon_button("window-close-symbolic", "Close quick settings");
         close_button.add_css_class("control-close");
         header.append(&back_button);
         let heading_morph = MorphBin::new();
         heading_morph.set_hexpand(true);
-        heading_morph.set_child(Some(&heading_text));
+        heading_morph.set_child(Some(&title));
         header.append(&heading_morph);
-        header.append(&clock);
+        header.append(&header_date);
         header.append(&close_button);
         root.append(&header);
 
@@ -1259,7 +1231,6 @@ impl ControlCenterView {
             stack: stack.clone(),
             back_button: back_button.clone(),
             title,
-            subtitle,
             footer_label,
             footer: footer.clone(),
             error_slot: error_slot.clone(),
@@ -1287,7 +1258,7 @@ impl ControlCenterView {
         let suggestion_section = gtk::Box::new(gtk::Orientation::Vertical, 7);
         suggestion_section.add_css_class("suggestion-section");
         suggestion_section.set_visible(false);
-        suggestion_section.append(&section_eyebrow("SUGGESTED NOW"));
+        suggestion_section.append(&section_eyebrow("Suggestions"));
         let suggestion_list = gtk::Box::new(gtk::Orientation::Vertical, 7);
         suggestion_list.add_css_class("suggestion-list");
         suggestion_section.append(&suggestion_list);
@@ -1322,7 +1293,7 @@ impl ControlCenterView {
             ControlCenterFocus::Power,
             &navigation,
         );
-        overview.append(&section_eyebrow("CONTROLS"));
+        overview.append(&section_eyebrow("Device controls"));
         overview.append(&quick_grid);
 
         let sliders = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -1331,7 +1302,7 @@ impl ControlCenterView {
         let overview_brightness = slider_row("display-brightness-symbolic", "Brightness");
         sliders.append(&overview_volume.slider.row);
         sliders.append(&overview_brightness.row);
-        overview.append(&section_eyebrow("LEVELS"));
+        overview.append(&section_eyebrow("Levels"));
         overview.append(&sliders);
 
         let overview_media = media_card(
@@ -1377,13 +1348,13 @@ impl ControlCenterView {
         summaries.append(&resources_summary_button);
         summaries.append(&battery_summary_button);
         summaries.append(&time_summary_button);
-        overview.append(&section_eyebrow("AT A GLANCE"));
+        overview.append(&section_eyebrow("System status"));
         overview.append(&summaries);
         let (storage_button, storage_summary) = summary_tile("drive-harddisk-symbolic", "Storage");
         storage_summary.set_max_width_chars(40);
         connect_navigation(&storage_button, ControlCenterFocus::Storage, &navigation);
         overview.append(&storage_button);
-        overview.append(&section_eyebrow("DESKTOP"));
+        overview.append(&section_eyebrow("Desktop"));
         overview.append(&desktop_mode_row(ActionHandle {
             sender: action_sender.clone(),
             errors: errors.clone(),
@@ -1411,7 +1382,7 @@ impl ControlCenterView {
         audio_page.append(&audio_hero);
         let detail_volume = volume_slider_row();
         audio_page.append(&detail_volume.slider.row);
-        audio_page.append(&section_eyebrow("OUTPUT"));
+        audio_page.append(&section_eyebrow("Output"));
         let audio_output_list = gtk::Box::new(gtk::Orientation::Vertical, 6);
         audio_output_list.add_css_class("audio-output-list");
         audio_output_list.set_vexpand(false);
@@ -1435,7 +1406,7 @@ impl ControlCenterView {
         let (keyboard_hero, keyboard_state, keyboard_detail) =
             detail_hero("input-keyboard-symbolic", "Current layout");
         keyboard_page.append(&keyboard_hero);
-        keyboard_page.append(&section_eyebrow("AVAILABLE LAYOUTS"));
+        keyboard_page.append(&section_eyebrow("Available layouts"));
         let keyboard_layout_list = gtk::Box::new(gtk::Orientation::Vertical, 6);
         keyboard_layout_list.add_css_class("keyboard-layout-list");
         keyboard_page.append(&keyboard_layout_list);
@@ -1496,29 +1467,30 @@ impl ControlCenterView {
         dnd_label.set_hexpand(true);
         let notification_dnd = gtk::Switch::new();
         notification_dnd.set_valign(gtk::Align::Center);
+        notification_dnd.update_property(&[gtk::accessible::Property::Label("Do Not Disturb")]);
+        notification_dnd.set_sensitive(notification_control.is_some());
         let clear_notifications = gtk::Button::with_label("Clear all");
         clear_notifications.add_css_class("compact-action");
-        notification_controls.append(&dnd_label);
         notification_controls.append(&notification_dnd);
+        notification_controls.append(&dnd_label);
         notification_controls.append(&clear_notifications);
         notifications_page.append(&notification_controls);
-        let notification_scroll = gtk::ScrolledWindow::new();
-        notification_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        notification_scroll.set_min_content_height(280);
-        notification_scroll.set_max_content_height(620);
         let notification_list = gtk::Box::new(gtk::Orientation::Vertical, 8);
         notification_list.add_css_class("notification-list");
-        let notification_empty = gtk::Label::new(Some("You’re all caught up"));
+        let notification_empty = gtk::Label::new(Some("No notifications"));
         notification_empty.add_css_class("notification-empty");
-        notification_empty.set_margin_top(28);
         notification_list.append(&notification_empty);
-        notification_scroll.set_child(Some(&notification_list));
-        notifications_page.append(&notification_scroll);
+        notifications_page.append(&notification_list);
         stack.add_named(
             &notifications_page,
             Some(ControlCenterFocus::Notifications.as_str()),
         );
-        root.append(&page_morph);
+        // Only the page scrolls. Its natural height keeps short pages compact.
+        let panel_scroll = gtk::ScrolledWindow::new();
+        panel_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        panel_scroll.set_propagate_natural_height(true);
+        panel_scroll.set_child(Some(&page_morph));
+        root.append(&panel_scroll);
         root.append(&error_slot);
         root.append(&footer);
 
@@ -1536,14 +1508,7 @@ impl ControlCenterView {
             alpha: 0.44,
         }));
 
-        // Bound the panel on shorter outputs without clipping its footer or input shape.
-        let panel_scroll = gtk::ScrolledWindow::new();
-        panel_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        panel_scroll.set_propagate_natural_height(true);
-        panel_scroll
-            .set_max_content_height(stage::panel_available_height(monitor.geometry().height()));
-        panel_scroll.set_child(Some(&root));
-        panel_morph.set_child(Some(&panel_scroll));
+        panel_morph.set_child(Some(&root));
         let stage_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         stage_box.set_size_request((monitor.geometry().width() - right_margin * 2).max(568), -1);
         stage_box.append(&panel_morph);
@@ -1551,7 +1516,9 @@ impl ControlCenterView {
 
         let time_page_for_navigation = time_page.clone();
         let notification_control_for_navigation = notification_control.clone();
+        let page_scroll = panel_scroll.vadjustment();
         *navigation.page_changed.borrow_mut() = Some(Rc::new(move |page| {
+            page_scroll.set_value(page_scroll.lower());
             sync_bluetooth_discovery(
                 &discovery_sender,
                 &discovery_current,
@@ -1624,10 +1591,18 @@ impl ControlCenterView {
         let sender_for_footer = action_sender.clone();
         let motion_for_footer = motion.clone();
         let output_for_footer = output_name.to_string();
-        footer.connect_clicked(move |_| {
+        footer.connect_clicked(move |button| {
             let focus = nav_for_footer.page.get();
             let sender = sender_for_footer.clone();
-            let output = output_for_footer.clone();
+            let output = button
+                .root()
+                .and_downcast::<gtk::ApplicationWindow>()
+                .and_then(|window| window.monitor())
+                .and_then(|monitor| monitor.connector())
+                .map_or_else(
+                    || output_for_footer.clone(),
+                    |connector| connector.to_string(),
+                );
             motion_for_footer.dismiss_then(move || {
                 let _ = sender.send(ActionRequest {
                     origin: control_center_origin(focus, "open-luma"),
@@ -1819,7 +1794,6 @@ impl ControlCenterView {
             window,
             stage_box,
             panel_morph,
-            panel_scroll,
             motion,
             current,
             navigation,
@@ -1864,7 +1838,7 @@ impl ControlCenterView {
             memory_gauge,
             time_page,
             timer_widgets: RefCell::new(BTreeMap::new()),
-            clock_label: clock,
+            header_date,
             errors,
             suppress_controls,
             bluetooth_discovery_active,
@@ -1872,6 +1846,7 @@ impl ControlCenterView {
             notification_list,
             notification_rows: RefCell::new(BTreeMap::new()),
             notification_empty,
+            clear_notifications,
             notification_dnd,
             notification_control,
         };
@@ -1887,8 +1862,6 @@ impl ControlCenterView {
 
     pub fn set_monitor(&self, monitor: &gtk::gdk::Monitor) {
         self.window.set_monitor(Some(monitor));
-        self.panel_scroll
-            .set_max_content_height(stage::panel_available_height(monitor.geometry().height()));
     }
 
     pub fn present(&self) {
@@ -2159,7 +2132,8 @@ impl ControlCenterView {
             self.errors.clone(),
             self.navigation.clone(),
         );
-        self.clock_label.set_label(&spec.clock);
+        self.header_date
+            .set_label(&time::local_date_label(spec.clock_epoch));
         self.notification_dnd.set_active(spec.notifications.dnd);
         self.update_notifications(&spec.notifications);
         let unavailable_page = match self.navigation.page.get() {
@@ -2211,6 +2185,8 @@ impl ControlCenterView {
             previous = card.widget.clone().upcast();
         }
         self.notification_empty.set_visible(rows.is_empty());
+        self.clear_notifications
+            .set_sensitive(!rows.is_empty() && self.notification_control.is_some());
     }
 
     pub fn update_suggestions(&self, suggestions: &[Suggestion]) {
@@ -2339,6 +2315,7 @@ fn tile_body(icon_name: &str, title: &str) -> TileBody {
     let text = gtk::Box::new(gtk::Orientation::Vertical, 3);
     text.set_hexpand(true);
     let title = gtk::Label::new(Some(title));
+    title.add_css_class("quick-tile-title");
     title.set_xalign(0.0);
     let detail = gtk::Label::new(None);
     detail.add_css_class("supporting-text");
@@ -3164,6 +3141,7 @@ fn update_toggle_tile(tile: &ToggleTile, spec: &QuickControlSpec) {
     tile.icon.set_icon_name(Some(&spec.icon_name));
     tile.title.set_label(&spec.label);
     tile.detail.set_label(&spec.detail);
+    tile.detail.set_tooltip_text(Some(&spec.detail));
     tile.root.set_visible(spec.available);
     tile.root.set_sensitive(spec.available);
     tile.toggle.set_active(spec.enabled);
@@ -3176,6 +3154,7 @@ fn update_action_tile(tile: &ActionTile, spec: &QuickControlSpec) {
     tile.icon.set_icon_name(Some(&spec.icon_name));
     tile.title.set_label(&spec.label);
     tile.detail.set_label(&spec.detail);
+    tile.detail.set_tooltip_text(Some(&spec.detail));
     tile.root.set_visible(spec.available);
     tile.root.set_sensitive(spec.available);
     set_enabled_class(&tile.root, spec.enabled);
@@ -3268,7 +3247,7 @@ fn metric_visual(percent: Option<u8>) -> MetricVisual {
 }
 
 fn percent_label(percent: Option<u8>) -> String {
-    percent.map_or_else(|| "--".to_string(), |value| value.to_string())
+    percent.map_or_else(|| "—".to_string(), |value| format!("{value}%"))
 }
 
 fn set_enabled_class(widget: &impl IsA<gtk::Widget>, enabled: bool) {
