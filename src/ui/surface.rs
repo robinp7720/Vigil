@@ -1131,9 +1131,6 @@ impl PrimarySurface {
         let window = base_window(application, monitor);
         window.add_css_class("bar-window");
         window.add_css_class("primary-bar");
-        if monitor.geometry().width() < 1_600 {
-            window.add_css_class("compact-bar");
-        }
         let popover_coordinator = Rc::new(RefCell::new(PopoverCoordinator::default()));
         let popover_registry = Rc::new(RefCell::new(BTreeMap::new()));
 
@@ -1639,9 +1636,6 @@ impl ReducedSurface {
         let window = base_window(application, monitor);
         window.add_css_class("bar-window");
         window.add_css_class("reduced-bar");
-        if monitor.geometry().width() < 1_600 {
-            window.add_css_class("compact-bar");
-        }
         let popover_coordinator = Rc::new(RefCell::new(PopoverCoordinator::default()));
         let popover_registry = Rc::new(RefCell::new(BTreeMap::new()));
 
@@ -1775,14 +1769,13 @@ impl ReducedSurface {
 }
 
 fn base_window(application: &gtk::Application, monitor: &gdk::Monitor) -> gtk::ApplicationWindow {
-    let width = bar_window_width_for_monitor_width(monitor.geometry().width());
     let window = gtk::ApplicationWindow::builder()
         .application(application)
         .title("Vigil")
         .build();
     window.set_decorated(false);
-    window.set_resizable(false);
-    window.set_default_size(width, BAR_HEIGHT);
+    // Both horizontal anchors follow the compositor's current logical output width.
+    window.set_default_size(-1, BAR_HEIGHT);
     window.init_layer_shell();
     window.set_namespace(Some("vigil"));
     window.set_layer(Layer::Top);
@@ -1794,13 +1787,24 @@ fn base_window(application: &gtk::Application, monitor: &gdk::Monitor) -> gtk::A
     window.set_margin(Edge::Left, stage::style().surface_margin);
     window.set_margin(Edge::Right, stage::style().surface_margin);
     window.set_monitor(Some(monitor));
+    window.connect_realize(|window| {
+        let Some(surface) = window.surface() else {
+            return;
+        };
+        let weak_window = window.downgrade();
+        let update_width = move |surface: &gdk::Surface| {
+            if let Some(window) = weak_window.upgrade() {
+                if surface.width() < 1_600 {
+                    window.add_css_class("compact-bar");
+                } else {
+                    window.remove_css_class("compact-bar");
+                }
+            }
+        };
+        update_width(&surface);
+        surface.connect_width_notify(update_width);
+    });
     window
-}
-
-fn bar_window_width_for_monitor_width(monitor_width: i32) -> i32 {
-    monitor_width
-        .saturating_sub(stage::style().surface_margin * 2)
-        .max(1)
 }
 
 /// Workspace buttons, each in a revealer slot. A new workspace's slot opens
@@ -3307,12 +3311,6 @@ mod tests {
         assert!(!plan.workspaces);
         assert!(!plan.title);
         assert!(plan.clock);
-    }
-
-    #[test]
-    fn bar_window_width_respects_configured_margins() {
-        assert_eq!(super::bar_window_width_for_monitor_width(3_840), 3_830);
-        assert_eq!(super::bar_window_width_for_monitor_width(1), 1);
     }
 
     #[test]
