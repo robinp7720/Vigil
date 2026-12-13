@@ -96,10 +96,7 @@ fn ambient_priority(candidate: &Candidate) -> u8 {
     }
 
     match candidate.card {
-        ContextCard::Media {
-            status: PlaybackStatus::Playing,
-            ..
-        } => 2,
+        ContextCard::Media { .. } => 2,
         ContextCard::Calendar { .. } => 1,
         _ => 0,
     }
@@ -192,11 +189,8 @@ fn candidates(
     }
 
     if source_is_healthy(snapshot, SourceId::Media)
-        && let Some(media) = snapshot
-            .system
-            .media
-            .as_ref()
-            .filter(|media| media.status == PlaybackStatus::Playing)
+        && let Some(media) = snapshot.system.media.as_ref()
+        && media.status != PlaybackStatus::Stopped
     {
         candidates.push(media_candidate(media));
     }
@@ -495,20 +489,17 @@ fn activity_candidate(
 }
 
 fn media_candidate(media: &MediaState) -> Candidate {
+    let card = ContextCard::Media {
+        player: media.player.clone(),
+        status: media.status.clone(),
+        title: media.title.clone(),
+        artist: media.artist.clone(),
+    };
+    let (key, generation) = dismissal_identity(&card);
     Candidate {
-        card: ContextCard::Media {
-            player: media.player.clone(),
-            status: media.status.clone(),
-            title: media.title.clone(),
-            artist: media.artist.clone(),
-        },
-        key: format!("media:{}", media.player),
-        generation: format!(
-            "{}:{}:{}",
-            media.player,
-            media.title.as_deref().unwrap_or_default(),
-            media.artist.as_deref().unwrap_or_default()
-        ),
+        card,
+        key,
+        generation,
         tier: ContextTier::Ambient,
         action_deadline: None,
         changed_at: media.changed_at,
@@ -719,10 +710,55 @@ mod tests {
     }
 
     #[test]
-    fn paused_media_is_not_center_context() {
+    fn paused_media_stays_in_the_center_until_a_meeting_is_imminent() {
+        let now = 1_800_000_000;
+        let thresholds = ThresholdConfig::default();
+        let dismissals = Dismissals::default();
+        let snapshot = fixture_snapshot()
+            .with_event("review", now + 60 * 60)
+            .with_media("Track", PlaybackStatus::Paused)
+            .build();
+
+        assert!(matches!(
+            select_context(&snapshot, now, &thresholds, &dismissals),
+            Some(ContextCard::Media {
+                status: PlaybackStatus::Paused,
+                ref title,
+                ..
+            }) if title.as_deref() == Some("Track")
+        ));
+        assert!(matches!(
+            select_context(&snapshot, now + 50 * 60, &thresholds, &dismissals),
+            Some(ContextCard::Calendar { .. })
+        ));
+    }
+
+    #[test]
+    fn dismissing_paused_media_hides_only_that_track() {
+        let now = 1_800_000_000;
+        let thresholds = ThresholdConfig::default();
+        let mut dismissals = Dismissals::default();
+        let paused = fixture_snapshot()
+            .with_media("Track", PlaybackStatus::Paused)
+            .build();
+        let selected = select_context(&paused, now, &thresholds, &dismissals).unwrap();
+        dismissals.dismiss(&selected, now, thresholds.critical_snooze_seconds);
+
+        assert_eq!(select_context(&paused, now, &thresholds, &dismissals), None);
+        let next = fixture_snapshot()
+            .with_media("Next track", PlaybackStatus::Paused)
+            .build();
+        assert!(matches!(
+            select_context(&next, now, &thresholds, &dismissals),
+            Some(ContextCard::Media { .. })
+        ));
+    }
+
+    #[test]
+    fn stopped_media_is_not_center_context() {
         let now = 1_800_000_000;
         let snapshot = fixture_snapshot()
-            .with_media("Track", PlaybackStatus::Paused)
+            .with_media("Track", PlaybackStatus::Stopped)
             .build();
 
         assert_eq!(

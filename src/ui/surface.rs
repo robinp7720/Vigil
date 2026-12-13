@@ -1215,9 +1215,11 @@ impl PrimarySurface {
         )]);
         let context_icon = gtk::Image::new();
         context_icon.add_css_class("context-icon");
+        context_icon.set_can_target(false);
         context_icon.set_pixel_size(16);
         context_icon.set_size_request(16, 16);
         let context_label = gtk::Label::new(None);
+        context_label.set_can_target(false);
         context_label.set_hexpand(false);
         context_label.set_xalign(0.5);
         context_label.set_max_width_chars(CENTER_TEXT_MAX_CHARS);
@@ -2242,6 +2244,8 @@ fn install_context_interactions(
 ) {
     let primary = gtk::GestureClick::new();
     primary.set_button(1);
+    // The icon and label target the row. Inline buttons handle their own clicks.
+    primary.set_propagation_phase(gtk::PropagationPhase::Target);
     let context_for_primary = current_context.clone();
     let context_row_for_origin = context_row.clone();
     primary.connect_pressed(move |_, _, _, _| {
