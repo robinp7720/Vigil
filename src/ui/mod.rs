@@ -345,6 +345,7 @@ fn preview_snapshot(connectors: &[String], scenario: &str, now_epoch: i64) -> cr
                     crate::PowerProfile::Performance,
                 ],
                 performance_degraded: None,
+                history: Default::default(),
                 stats: crate::PowerStats {
                     battery_idle: None,
                     energy_rate_mw: Some(8_400),
@@ -414,6 +415,23 @@ fn preview_snapshot(connectors: &[String], scenario: &str, now_epoch: i64) -> cr
                     ..crate::AiProviderUsage::default()
                 },
             };
+        }
+        "power" => {
+            let history = Arc::make_mut(&mut snapshot.system.power.history);
+            for minute in (0..=60).rev() {
+                let base = [8400, 6700, 7100, 9200, 6300, 7800, 6100][minute % 7];
+                let load = match minute {
+                    12..=16 => 9000,
+                    32..=34 => 16_000,
+                    45..=50 => 4800,
+                    _ => 0,
+                };
+                history.record(
+                    now_epoch - minute as i64 * 60,
+                    Some(78 + (minute / 3) as u8),
+                    Some(base + load),
+                );
+            }
         }
         "escalation" => {
             snapshot.system.power.battery_percent = Some(6);

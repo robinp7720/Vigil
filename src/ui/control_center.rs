@@ -1,4 +1,5 @@
 mod audio;
+mod battery_history;
 mod connectivity;
 mod dismiss_targets;
 mod notification_images;
@@ -235,6 +236,7 @@ pub struct PowerStatSpec {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PowerPageSpec {
+    pub history: std::sync::Arc<crate::model::BatteryHistory>,
     pub hero_icon: &'static str,
     pub hero_eyebrow: &'static str,
     pub hero_title: String,

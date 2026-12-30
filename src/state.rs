@@ -380,6 +380,20 @@ fn normalize_outputs(
 }
 
 fn normalize_power(mut value: PowerState, current: &PowerState, observed_at: i64) -> PowerState {
+    if value.battery_present {
+        if value.history.level.is_empty() && value.history.draw_mw.is_empty() {
+            value.history = current.history.clone();
+        }
+        let draw = value
+            .stats
+            .energy_rate_mw
+            .filter(|_| !value.charging && value.stats.battery_idle.is_none());
+        std::sync::Arc::make_mut(&mut value.history).record(
+            observed_at,
+            value.battery_percent,
+            draw,
+        );
+    }
     value.changed_at = if power_semantically_equal(&value, current) {
         current.changed_at
     } else {
@@ -596,6 +610,35 @@ mod tests {
     };
 
     use super::StateStore;
+
+    #[test]
+    fn battery_history_rolls_forward_across_polls_and_profile_events() {
+        let mut power = PowerState {
+            battery_present: true,
+            battery_percent: Some(51),
+            ..Default::default()
+        };
+        power.stats.energy_rate_mw = Some(8_000);
+        let mut state = super::normalize_power(power.clone(), &PowerState::default(), 10);
+        state = super::normalize_power(power.clone(), &state, 15);
+        assert_eq!(state.changed_at, 10);
+        assert_eq!(state.history.level.len(), 2);
+
+        power.charging = true;
+        state = super::normalize_power(power.clone(), &state, 15);
+        assert_eq!(state.history.draw_mw.len(), 2);
+        assert_eq!(state.history.draw_mw[0].value, Some(8000));
+        assert_eq!(state.history.draw_mw[1].value, None);
+
+        power.charging = false;
+        power.stats.battery_idle = Some(crate::model::BatteryIdle::Full);
+        state = super::normalize_power(power, &state, 3615);
+        assert_eq!(state.history.level.len(), 2);
+        assert_eq!(state.history.level[0].at, 15);
+        assert_eq!(state.history.draw_mw[1].value, None);
+        let desktop = super::normalize_power(PowerState::default(), &state, 3620);
+        assert!(desktop.history.level.is_empty() && desktop.history.draw_mw.is_empty());
+    }
 
     #[test]
     fn storage_preserves_last_snapshot_on_failure_or_staleness_and_recovers() {

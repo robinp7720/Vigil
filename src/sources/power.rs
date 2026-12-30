@@ -20,7 +20,7 @@ use crate::{
 };
 
 use super::SourceSupervisor;
-use crate::model::BatteryIdle;
+use crate::model::{BatteryHistory, BatteryIdle, BatteryReading};
 
 // Short enough for the Power page's live readings to feel current.
 const POWER_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -85,12 +85,16 @@ pub fn spawn_power_source(
 ) -> thread::JoinHandle<()> {
     spawn_profile_watcher(sender.clone(), cancelled.clone());
     let mut connection = None;
+    let mut seed_history = true;
     SourceSupervisor::spawn_with_retry(cancelled.clone(), POWER_POLL_INTERVAL, retry, move || {
         if connection.is_none() {
             connection = Connection::system().ok();
         }
-        match publish_power_snapshot(&sender, &cancelled, connection.as_ref()) {
-            Ok(()) => Ok(true),
+        match publish_power_snapshot(&sender, &cancelled, connection.as_ref(), seed_history) {
+            Ok(()) => {
+                seed_history = false;
+                Ok(true)
+            }
             Err(error) => {
                 connection = None;
                 let _ = sender.send(StateUpdate::Health {
@@ -129,7 +133,7 @@ fn spawn_profile_watcher(sender: Sender<StateUpdate>, cancelled: Arc<AtomicBool>
             if cancelled.load(Ordering::Relaxed) {
                 break;
             }
-            let _ = publish_power_snapshot(&sender, &cancelled, Some(&connection));
+            let _ = publish_power_snapshot(&sender, &cancelled, Some(&connection), false);
         }
     });
 }
@@ -138,6 +142,7 @@ fn publish_power_snapshot(
     sender: &Sender<StateUpdate>,
     cancelled: &Arc<AtomicBool>,
     connection: Option<&Connection>,
+    seed_history: bool,
 ) -> Result<()> {
     let battery = read_power_battery(connection)?;
     let profiles = read_power_profiles(connection);
@@ -160,6 +165,14 @@ fn publish_power_snapshot(
         available_profiles: profiles.available,
         performance_degraded: profiles.degraded,
         stats,
+        history: if seed_history && battery.present {
+            connection
+                .and_then(read_upower_history)
+                .unwrap_or_default()
+                .into()
+        } else {
+            Default::default()
+        },
         changed_at: 0,
     }));
 
@@ -175,6 +188,71 @@ fn read_power_battery(connection: Option<&Connection>) -> Result<BatterySnapshot
         Some(Ok(snapshot)) => Ok(snapshot),
         _ => read_sysfs_battery(Path::new(POWER_SUPPLY_PATH)),
     }
+}
+
+/// The aggregate display device has no history. Only import a physical
+/// battery's data when it represents the whole system.
+fn read_upower_history(connection: &Connection) -> Option<BatteryHistory> {
+    let upower = Proxy::new(
+        connection,
+        UPOWER_DESTINATION,
+        UPOWER_PATH,
+        UPOWER_INTERFACE,
+    )
+    .ok()?;
+    let paths: Vec<OwnedObjectPath> = upower.call("EnumerateDevices", &()).ok()?;
+    let mut battery = None;
+    for path in &paths {
+        let device = Proxy::new(
+            connection,
+            UPOWER_DESTINATION,
+            path.as_str(),
+            UPOWER_DEVICE_INTERFACE,
+        )
+        .ok()?;
+        if device.get_property::<u32>("Type").ok()? == 2
+            && device.get_property::<bool>("PowerSupply").ok()?
+            && device.get_property::<bool>("IsPresent").ok()?
+        {
+            if battery.is_some() {
+                return None;
+            }
+            battery = Some(device);
+        }
+    }
+    let battery = battery?;
+    let read = |kind: &str| {
+        let window = BatteryHistory::WINDOW as u32;
+        // Keep individual observations and state transitions, not bucket averages.
+        let rows: Vec<(u32, f64, u32)> = battery
+            .call("GetHistory", &(kind, window, window))
+            .unwrap_or_default();
+        history_readings(rows, kind == "rate")
+    };
+    Some(BatteryHistory {
+        level: read("charge"),
+        draw_mw: read("rate"),
+    })
+}
+
+fn history_readings(rows: Vec<(u32, f64, u32)>, rate: bool) -> Vec<BatteryReading> {
+    // UPower returns newest first. A state of zero marks a daemon restart.
+    rows.into_iter()
+        .rev()
+        .map(|(at, value, state)| {
+            let value = if !value.is_finite() || value < 0.0 || state == 0 {
+                None
+            } else if rate {
+                (state == 2).then(|| (value * 1000.0).round() as u32)
+            } else {
+                (value <= 100.0).then(|| value.round() as u32)
+            };
+            BatteryReading {
+                at: i64::from(at),
+                value,
+            }
+        })
+        .collect()
 }
 
 fn read_upower_battery(connection: &Connection) -> Result<BatterySnapshot> {
@@ -625,6 +703,46 @@ mod tests {
         BatterySnapshot, battery_severity, map_power_profile, merge_battery_stats, read_cpu_stats,
         read_sysfs_battery, read_sysfs_battery_stats,
     };
+
+    #[test]
+    fn upower_history_keeps_breaks_and_excludes_charge_rates_from_draw() {
+        let rows = vec![
+            (60, 12.345, 2),
+            (50, 0.0, 0),
+            (40, 20.0, 1),
+            (30, 0.0, 4),
+            (20, f64::NAN, 2),
+            (10, -1.0, 2),
+        ];
+        let readings = |rate| {
+            super::history_readings(rows.clone(), rate)
+                .into_iter()
+                .map(|s| (s.at, s.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            readings(true),
+            [
+                (10, None),
+                (20, None),
+                (30, None),
+                (40, None),
+                (50, None),
+                (60, Some(12_345))
+            ]
+        );
+        assert_eq!(
+            readings(false),
+            [
+                (10, None),
+                (20, None),
+                (30, Some(0)),
+                (40, Some(20)),
+                (50, None),
+                (60, Some(12))
+            ]
+        );
+    }
 
     fn scratch_dir(name: &str) -> std::path::PathBuf {
         let unique = SystemTime::now()

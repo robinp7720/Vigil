@@ -166,6 +166,7 @@ pub(super) fn power_page_spec(power: &crate::PowerState) -> PowerPageSpec {
     }
 
     PowerPageSpec {
+        history: power.history.clone(),
         hero_icon,
         hero_eyebrow,
         hero_title,
@@ -269,6 +270,7 @@ pub(super) fn format_gigahertz(megahertz: u32) -> String {
 }
 
 pub(super) struct PowerPage {
+    history: Rc<battery_history::HistoryView>,
     pub(super) root: gtk::Box,
     pub(super) hero_icon: gtk::Image,
     pub(super) hero_eyebrow: gtk::Label,
@@ -317,6 +319,9 @@ pub(super) fn power_page() -> PowerPage {
     hero.append(&text);
     root.append(&hero);
 
+    let history = battery_history::HistoryView::new();
+    root.append(&history.root);
+
     root.append(&section_eyebrow("Power profile"));
     let switcher = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     switcher.add_css_class("power-profile-switcher");
@@ -363,6 +368,7 @@ pub(super) fn power_page() -> PowerPage {
     root.append(&stats);
 
     PowerPage {
+        history,
         root,
         hero_icon,
         hero_eyebrow,
@@ -408,6 +414,7 @@ pub(super) fn update_power_page(page: &PowerPage, spec: &PowerPageSpec) {
     page.hero_eyebrow.set_label(spec.hero_eyebrow);
     page.hero_title.set_label(&spec.hero_title);
     page.hero_detail.set_label(&spec.hero_detail);
+    page.history.update(&spec.history);
 
     for (profile, button) in &page.profile_buttons {
         let Some(option) = spec

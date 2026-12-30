@@ -39,6 +39,12 @@ on that display. Right-click the bell to toggle Do Not Disturb, scroll over the
 speaker to change tracks or scroll over Power to switch profiles. Press Escape
 or click outside Quick Settings to dismiss it.
 
+Open Power to see the last hour of battery level and draw. Hover over either
+graph to compare the nearest readings at the same time. Draw measures power
+leaving the battery, so charging and idle periods appear as gaps. Vigil imports
+available UPower history at startup for a single system battery. It keeps live
+samples in memory and hides graphs with no readings.
+
 ```sh
 vigil control-center toggle
 vigil timer start 25m --label Focus
@@ -109,4 +115,4 @@ Example config and the stylesheet installed above, with sample status data.
 
 ![Vigil bar and quick settings](docs/screenshots/quick-settings.png)
 
-![Vigil battery status and power profiles](docs/screenshots/power.png)
+![Vigil battery level, draw and power profiles](docs/screenshots/power.png)

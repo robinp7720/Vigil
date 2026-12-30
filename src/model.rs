@@ -581,8 +581,41 @@ pub struct PowerState {
     pub performance_degraded: Option<String>,
     #[serde(default)]
     pub stats: PowerStats,
+    /// Shared across UI snapshots, never persisted or sent to clients.
+    #[serde(skip)]
+    pub history: std::sync::Arc<BatteryHistory>,
     #[serde(default)]
     pub changed_at: i64,
+}
+
+/// UPower records level changes and rate readings at different times.
+/// Missing readings delimit gaps, including time spent on mains power for draw.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatteryHistory {
+    pub level: Vec<BatteryReading>,
+    pub draw_mw: Vec<BatteryReading>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatteryReading {
+    pub at: i64,
+    pub value: Option<u32>,
+}
+
+impl BatteryHistory {
+    pub const WINDOW: i64 = 3600;
+
+    pub fn record(&mut self, at: i64, percent: Option<u8>, draw_mw: Option<u32>) {
+        for (samples, value) in [
+            (&mut self.level, percent.map(u32::from)),
+            (&mut self.draw_mw, draw_mw),
+        ] {
+            // Profile change signals can coincide with a poll. Replace the
+            // reading for this second and discard future samples after clock jumps.
+            samples.retain(|sample| (at - Self::WINDOW..at).contains(&sample.at));
+            samples.push(BatteryReading { at, value });
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
