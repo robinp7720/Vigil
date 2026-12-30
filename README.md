@@ -26,14 +26,18 @@ Wayland session, then add it to your compositor's startup configuration.
 Add `~/.local/bin` to your `PATH` to use the commands below.
 Vigil provides notifications, so stop any other notification daemon first.
 
-Audio uses `wpctl` and `pactl`; media uses `playerctl`; network controls use
-NetworkManager. Bluetooth and power profiles use BlueZ and power-profiles-daemon.
-Install `brightnessctl` for backlight controls and [Luma](https://github.com/robinp7720/Luma)
-for desktop search.
+Audio uses `wpctl` and `pactl`. Media uses `playerctl` and the session bus.
+Network controls use NetworkManager. Bluetooth and power profiles use BlueZ
+and power-profiles-daemon. Install `brightnessctl` for backlight controls and
+[Luma](https://github.com/robinp7720/Luma) for desktop search. The optional
+dotfiles calendar helper uses Python 3 and either khal or gcalcli.
 
 ## Usage
 
-Click the bar's status icons to open quick settings, or run:
+Click a status icon for its settings. Each clock opens the calendar and timers
+on that display. Right-click the bell to toggle Do Not Disturb, scroll over the
+speaker to change tracks or scroll over Power to switch profiles. Press Escape
+or click outside Quick Settings to dismiss it.
 
 ```sh
 vigil control-center toggle
@@ -41,9 +45,63 @@ vigil timer start 25m --label Focus
 vigil media play-pause
 ```
 
-Configuration options are in [config.example.toml](config.example.toml).
-Edit `~/.config/vigil/style.css` for styling; an optional `colors.css` overrides
-the palette. Run `vigil --help` for more commands.
+The center shows actions for the displayed item. Dismissing a timer action
+keeps it hidden across ticks until the timer is paused, resumed or completed.
+Open Quick Settings to see other suggestions.
+
+## Configuration
+
+Start with [config.example.toml](config.example.toml). The primary bar uses
+`modules.full`. If the configured output disappears, Vigil chooses a connected
+fallback and keeps it until the preferred display returns or the fallback
+disconnects. The launcher stays on the left. Workspaces and the focused app
+follow it. The center shows context or the focused title. The remaining status
+buttons follow the order in the list. Use `critical_warning` in place of
+`context` for critical alerts only.
+
+Other displays use `modules.reduced`. They support `workspaces`, `focused_app`,
+`focused_title`, `critical_warning` and `clock` in fixed positions. Remove a
+module to hide it. Unsupported reduced modules produce a configuration error.
+
+Send SIGHUP to reload the output choice, module lists, thresholds, experience,
+routines, `style.css` and optional `colors.css`. Restart after changing geometry
+in `[style]`, locale, freshness, retry delays, command rules or notification
+settings. If any change requires a restart, the entire current configuration
+stays active until restart. The Zsh hook rereads changed command rules on the
+next command. Start a new shell after installing an updated hook.
+
+```sh
+systemctl --user kill --kill-whom=main --signal=HUP vigil.service
+systemctl --user restart vigil.service
+```
+
+The next event refreshes at most two minutes apart under the default policy.
+Monthly agenda queries run only while the calendar is visible. Cached responses
+retain the original fetch time. A failed refresh reports the provider error.
+The `freshness` keys for compositor, network, Bluetooth, media and activity
+and `retry_backoff.activity_seconds` are deprecated. Remove those keys from
+older configurations. The streams report disconnects directly and activity
+arrives through local commands.
+
+`notifications.preview_seconds` limits the visible preview for ordinary
+server-timed notifications. Their actions remain available in history until
+the low or normal timeout expires. Explicit client timeouts, critical alerts
+and persistent alerts retain their own lifetimes. Transient notifications
+never enter history or unread counts.
+
+## Testing
+
+`cargo test --locked` covers the model and providers. The following tests
+create private Niri, D-Bus and state directories. Install Niri, Xvfb,
+`xvfb-run`, `dbus-run-session`, `xdotool`, `grim` and `notify-send` to run them.
+The second test saves synthetic screenshots in `target/desktop-test/`. Pointer
+checks for the dotfiles layout run when its stylesheet and palette are present.
+
+```sh
+cargo build --release --locked
+python3 tests/nested_lifecycle.py target/release/vigil
+python3 tests/nested_bar.py target/release/vigil
+```
 
 ## Screenshots
 
