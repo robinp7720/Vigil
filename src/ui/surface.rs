@@ -327,22 +327,38 @@ fn bar_suggestion(
     let Some(context) = selected_context else {
         return suggestions.first().cloned();
     };
-    let tier = context_tier(context);
-    if tier == ContextTier::Ambient {
-        return suggestions.first().cloned();
-    }
-
-    let related_context = match context_action(context) {
-        Some(ContextAction::OpenControlCenter(context)) => Some(context),
-        _ => None,
-    };
     suggestions
         .iter()
         .find(|suggestion| {
             suggestion.source == SuggestionSource::Live
-                && Some(suggestion.context) == related_context
+                && matches_context(context, &suggestion.action)
         })
         .cloned()
+}
+
+fn matches_context(context: &ContextCard, action: &SuggestionAction) -> bool {
+    use ActionIntent::*;
+    use SuggestionAction::*;
+    match (context, action) {
+        (
+            ContextCard::Timer {
+                id,
+                completed,
+                target_epoch,
+                ..
+            },
+            Intent(intent),
+        ) => match intent {
+            CancelTimer { id: target } => *completed && id == target,
+            ResumeTimer { id: target } => !completed && target_epoch.is_none() && id == target,
+            PauseTimer { id: target } => !completed && target_epoch.is_some() && id == target,
+            _ => false,
+        },
+        (ContextCard::Calendar { .. }, OpenControlCenter(DesktopContext::Clock))
+        | (ContextCard::Battery { .. }, Intent(SetPowerProfile { .. }))
+        | (ContextCard::Media { .. }, Intent(ToggleMute)) => true,
+        _ => false,
+    }
 }
 
 fn workspace_button_spec(workspace: &WorkspaceState) -> WorkspaceButtonSpec {
@@ -671,10 +687,11 @@ impl SurfaceRegistry {
             self.clear();
             return;
         }
-        let suggestions = self.suggestions.borrow_mut().suggestions(
+        let suggestions = self.suggestions.borrow_mut().suggestions_for_bar(
             snapshot,
             config,
             snapshot.system.clock.epoch_seconds,
+            &self.dismissals.borrow(),
         );
         let desired_specs = surface_specs_with_suggestions(
             snapshot,
@@ -3278,6 +3295,73 @@ mod tests {
         );
         assert!(specs[0].context.is_some());
         assert!(specs[0].suggestion.is_none());
+    }
+
+    #[test]
+    fn inline_timer_actions_follow_deadline_lifecycle_and_dismissal() {
+        let mut state = snapshot([output("DP-5", &[], None, false)]);
+        let now = state.system.clock.epoch_seconds;
+        let done = |id: &str, deadline| crate::TimerState {
+            id: id.into(),
+            label: id.into(),
+            target_epoch: Some(deadline),
+            completed: true,
+            ..Default::default()
+        };
+        state.system.timers = vec![done("Slow", now - 1), done("Fast", now - 5)];
+        let config = AppConfig::default();
+        let mut engine = SuggestionEngine::default();
+        let mut dismissals = Dismissals::default();
+        let suggestions = engine.suggestions_for_bar(&state, &config, now, &dismissals);
+        let specs =
+            super::surface_specs_with_suggestions(&state, &config, &dismissals, &suggestions);
+        let context = specs[0].context.as_ref().unwrap();
+        assert_eq!(context.text, "Fast done");
+        assert_eq!(
+            specs[0].suggestion.as_ref().unwrap().action,
+            crate::SuggestionAction::Intent(ActionIntent::CancelTimer { id: "Fast".into() })
+        );
+        dismissals.dismiss(&context.card, now, 300);
+        let stale =
+            super::surface_specs_with_suggestions(&state, &config, &dismissals, &suggestions);
+        assert!(stale[0].suggestion.is_none());
+        let next = engine.suggestions_for_bar(&state, &config, now, &dismissals);
+        assert_eq!(
+            next[0].action,
+            crate::SuggestionAction::Intent(ActionIntent::CancelTimer { id: "Slow".into() })
+        );
+        state.system.timers = vec![crate::TimerState {
+            id: "Tea".into(),
+            label: "Tea".into(),
+            remaining_seconds: 90,
+            target_epoch: Some(now + 90),
+            ..Default::default()
+        }];
+        let running = engine.suggestions(&state, &config, now);
+        assert_eq!(running[0].action_label, "Pause");
+        assert!(engine.dismiss(&running[0].id, now));
+        state.system.timers[0].remaining_seconds -= 1;
+        assert!(engine.suggestions(&state, &config, now + 1).is_empty());
+        state.system.timers[0].target_epoch = None;
+        let paused = engine.suggestions(&state, &config, now + 1);
+        let specs = super::surface_specs_with_suggestions(&state, &config, &dismissals, &paused);
+        assert!(specs[0].context.as_ref().unwrap().text.contains("paused"));
+        assert_eq!(
+            specs[0].suggestion.as_ref().unwrap().action,
+            crate::SuggestionAction::Intent(ActionIntent::ResumeTimer { id: "Tea".into() })
+        );
+        assert!(
+            super::bar_suggestion(Some(&specs[0].context.as_ref().unwrap().card), &running)
+                .is_none()
+        );
+        let calendar = crate::ContextCard::Calendar {
+            id: "42".into(),
+            title: "Lunch".into(),
+            location: None,
+            start_epoch: now,
+            tier: crate::ContextTier::Imminent,
+        };
+        assert!(super::bar_suggestion(Some(&calendar), &paused).is_none());
     }
 
     #[test]

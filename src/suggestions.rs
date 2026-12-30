@@ -174,12 +174,22 @@ impl SuggestionEngine {
         config: &AppConfig,
         now_epoch: i64,
     ) -> Vec<Suggestion> {
+        self.suggestions_for_bar(snapshot, config, now_epoch, &crate::Dismissals::default())
+    }
+
+    pub(crate) fn suggestions_for_bar(
+        &mut self,
+        snapshot: &BarSnapshot,
+        config: &AppConfig,
+        now_epoch: i64,
+        dismissals: &crate::Dismissals,
+    ) -> Vec<Suggestion> {
         if self.prune(&config.routines, now_epoch) {
             self.persist_or_warn();
         }
 
         let mut suggestions = if config.experience.suggestions {
-            live_suggestions(snapshot, config, now_epoch)
+            live_suggestions(snapshot, config, now_epoch, dismissals)
         } else {
             Vec::new()
         };
@@ -472,7 +482,12 @@ fn suggestion_state_path() -> Result<PathBuf> {
     Ok(root.join("vigil").join("routines.json"))
 }
 
-fn live_suggestions(snapshot: &BarSnapshot, config: &AppConfig, now_epoch: i64) -> Vec<Suggestion> {
+fn live_suggestions(
+    snapshot: &BarSnapshot,
+    config: &AppConfig,
+    now_epoch: i64,
+    dismissals: &crate::Dismissals,
+) -> Vec<Suggestion> {
     let mut suggestions = Vec::new();
     let power = &snapshot.system.power;
     if power.battery_present
@@ -543,53 +558,53 @@ fn live_suggestions(snapshot: &BarSnapshot, config: &AppConfig, now_epoch: i64) 
         }
     }
 
-    if let Some(timer) = snapshot
-        .system
-        .timers
-        .iter()
-        .find(|timer| timer.completed)
-        .or_else(|| {
-            let soon = config.thresholds.timer_soon_minutes.saturating_mul(60);
-            snapshot
-                .system
-                .timers
-                .iter()
-                .filter(|timer| !timer.completed && timer.remaining_seconds <= soon)
-                .min_by_key(|timer| timer.remaining_seconds)
-        })
-    {
-        let (title, action_label, action, priority) = if timer.completed {
+    if let Some(crate::ContextCard::Timer {
+        id,
+        label,
+        completed,
+        target_epoch,
+        ..
+    }) = crate::context::selected_timer(
+        &snapshot.system.timers,
+        now_epoch,
+        &config.thresholds,
+        dismissals,
+    ) {
+        let (title, reason, action_label, action, priority) = if completed {
             (
-                format!("{} is complete", timer.label),
+                format!("{label} is complete"),
+                "The countdown has ended",
                 "Clear",
-                SuggestionAction::Intent(ActionIntent::CancelTimer {
-                    id: timer.id.clone(),
-                }),
+                ActionIntent::CancelTimer { id: id.clone() },
                 94,
+            )
+        } else if target_epoch.is_none() {
+            (
+                format!("{label} is paused"),
+                "Continue the paused countdown",
+                "Resume",
+                ActionIntent::ResumeTimer { id: id.clone() },
+                86,
             )
         } else {
             (
-                format!("{} is nearly done", timer.label),
+                format!("{label} is nearly done"),
+                "The countdown is nearly over",
                 "Pause",
-                SuggestionAction::Intent(ActionIntent::PauseTimer {
-                    id: timer.id.clone(),
-                }),
+                ActionIntent::PauseTimer { id: id.clone() },
                 86,
             )
         };
         suggestions.push(live_suggestion(
             "timer",
             title,
-            "A running timer needs attention",
+            reason,
             action_label,
             "alarm-symbolic",
-            action,
+            SuggestionAction::Intent(action),
             DesktopContext::Clock,
             priority,
-            format!(
-                "{}:{}:{}",
-                timer.id, timer.completed, timer.remaining_seconds
-            ),
+            format!("{id}:{action_label}"),
         ));
     }
 

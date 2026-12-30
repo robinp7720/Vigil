@@ -99,10 +99,13 @@ pub fn context_text(card: &ContextCard, now_epoch: i64) -> String {
             label,
             remaining_seconds,
             completed,
+            target_epoch,
             ..
         } => {
             if *completed {
                 format!("{label} done")
+            } else if target_epoch.is_none() {
+                format!("{label} paused · {}", clock_duration(*remaining_seconds))
             } else {
                 format!("{label} · {}", clock_duration(*remaining_seconds))
             }

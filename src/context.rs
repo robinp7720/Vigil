@@ -331,6 +331,19 @@ fn battery_candidates(power: &PowerState, thresholds: &ThresholdConfig) -> Vec<C
     Vec::new()
 }
 
+pub(crate) fn selected_timer(
+    timers: &[TimerState],
+    now_epoch: i64,
+    thresholds: &ThresholdConfig,
+    dismissals: &Dismissals,
+) -> Option<ContextCard> {
+    timer_candidates(timers, now_epoch, thresholds)
+        .into_iter()
+        .filter(|candidate| !dismissals.suppresses(candidate, now_epoch))
+        .max_by_key(priority_key)
+        .map(|candidate| candidate.card)
+}
+
 fn timer_candidates(
     timers: &[TimerState],
     now_epoch: i64,
@@ -376,7 +389,12 @@ fn timer_candidates(
                         tier: ContextTier::Imminent,
                     },
                     key: format!("timer:{}", timer.id),
-                    generation: "imminent".to_string(),
+                    generation: if timer.target_epoch.is_none() {
+                        "paused"
+                    } else {
+                        "imminent"
+                    }
+                    .to_string(),
                     tier: ContextTier::Imminent,
                     action_deadline: Some(deadline),
                     changed_at: timer.changed_at,
@@ -530,11 +548,14 @@ fn dismissal_identity(card: &ContextCard) -> (String, String) {
             id,
             completed,
             tier,
+            target_epoch,
             ..
         } => (
             format!("timer:{id}"),
             if *completed || *tier == ContextTier::Critical {
                 "completed"
+            } else if target_epoch.is_none() {
+                "paused"
             } else {
                 "imminent"
             }
