@@ -40,8 +40,8 @@ pub use integration::{
     context_snapshot, context_snapshots, intent_for_context_action, lockscreen_snapshot,
 };
 pub use ipc::{
-    ControlClient, ControlRequest, ControlResponse, ControlSocket, OsdContent, OsdKind,
-    control_socket_path,
+    ControlClient, ControlRequest, ControlResponse, ControlSocket, DictationState, OsdContent,
+    OsdKind, control_socket_path,
 };
 pub use model::{
     ActionIntent, ActivityState, ActivityStatus, ActivityUpdate, AiProviderUsage, AiQuota,
@@ -122,6 +122,7 @@ pub fn run_test_control_server(requests: usize) -> Result<()> {
             | ControlRequest::PresentationGet
             | ControlRequest::PresentationSet { .. }
             | ControlRequest::OsdShow { .. }
+            | ControlRequest::Dictation { .. }
             | ControlRequest::OsdHide
             | ControlRequest::MediaGet
             | ControlRequest::MediaControl { .. } => Ok(ControlResponse::Error {

@@ -55,6 +55,22 @@ The center shows actions for the displayed item. Dismissing a timer action
 keeps it hidden across ticks until the timer is paused, resumed or completed.
 Open Quick Settings to see other suggestions.
 
+### Dictation
+
+The dictation overlay shows microphone level, mute status and elapsed time
+without taking keyboard focus. It stays visible alongside the volume display.
+Send a newline-terminated JSON message to `$XDG_RUNTIME_DIR/vigil.sock` for
+each update. Vigil receives no audio or transcript.
+
+```json
+{"type":"dictation","state":{"phase":"listening","seconds":7,"level":72,"muted":false}}
+```
+
+Use a level from 0 to 100. Set `state` to `{"phase":"transcribing"}` while
+processing speech and `{"phase":"idle"}` to hide the overlay. Send updates
+at least once per second. The overlay disappears after two seconds of silence
+from the client.
+
 ## Configuration
 
 Start with [config.example.toml](config.example.toml). The primary bar uses

@@ -81,6 +81,7 @@ struct UiRuntime {
     pending_control_actions: BTreeMap<String, Sender<ControlResponse>>,
     next_control_action_id: u64,
     osd: osd::Osd,
+    dictation: osd::Osd,
 }
 
 struct UiControlRequest {
@@ -856,6 +857,7 @@ fn start_runtime(config: AppConfig, config_path: &Path) -> Result<(UiRuntime, Ru
             pending_control_actions: BTreeMap::new(),
             next_control_action_id: 0,
             osd: osd::Osd::default(),
+            dictation: osd::Osd::dictation(),
         },
         RuntimeHandles { cancelled, joins },
     ))
@@ -1115,6 +1117,7 @@ fn handle_control_request(
         | ControlRequest::PresentationGet
         | ControlRequest::PresentationSet { .. }
         | ControlRequest::OsdShow { .. }
+        | ControlRequest::Dictation { .. }
         | ControlRequest::OsdHide
         | ControlRequest::MediaGet
         | ControlRequest::MediaControl { .. }) => {
@@ -1282,6 +1285,17 @@ fn drain_control_requests(runtime: &mut UiRuntime) {
                         message: "no monitor is available for the on-screen display".to_string(),
                     }
                 });
+            }
+            ControlRequest::Dictation { state } => {
+                let output = runtime.store.snapshot().focused_output.clone();
+                let result = if runtime.dictation.update_dictation(state, output.as_deref()) {
+                    ControlResponse::Accepted
+                } else {
+                    ControlResponse::Error {
+                        message: "No output for dictation".into(),
+                    }
+                };
+                let _ = request.response_tx.send(result);
             }
             ControlRequest::OsdHide => {
                 runtime.osd.hide();

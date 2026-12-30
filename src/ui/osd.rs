@@ -14,7 +14,7 @@ use gtk::prelude::*;
 use gtk4::{self as gtk, cairo, gdk};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
-use crate::{OsdContent, OsdKind};
+use crate::{DictationState, OsdContent, OsdKind};
 
 use super::surface::monitors_by_connector;
 
@@ -68,6 +68,29 @@ fn countdown_presentation(remaining: u32, total: u32) -> Presentation {
     }
 }
 
+fn dictation_presentation(seconds: u8, level: u8, muted: bool) -> Presentation {
+    Presentation {
+        icon: if muted {
+            "microphone-sensitivity-muted-symbolic"
+        } else {
+            "audio-input-microphone-symbolic"
+        },
+        title: if muted {
+            "Microphone muted"
+        } else {
+            "Listening"
+        }
+        .into(),
+        fraction: if muted {
+            0.0
+        } else {
+            f64::from(level.min(100)) / 100.0
+        },
+        value: format!("0:{:02} / 0:29", seconds.min(29)),
+        muted,
+    }
+}
+
 struct Widgets {
     window: gtk::ApplicationWindow,
     icon: gtk::Image,
@@ -75,15 +98,67 @@ struct Widgets {
     bar: gtk::ProgressBar,
     value: gtk::Label,
     output: Option<String>,
+    hint: gtk::Label,
 }
 
 #[derive(Default)]
 pub(super) struct Osd {
+    dictation: bool,
     widgets: Rc<RefCell<Option<Widgets>>>,
     timer: Rc<RefCell<Option<glib::SourceId>>>,
 }
 
 impl Osd {
+    pub fn dictation() -> Self {
+        Self {
+            dictation: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn update_dictation(&mut self, state: DictationState, output: Option<&str>) -> bool {
+        if state == DictationState::Idle {
+            self.hide();
+            return true;
+        }
+        let Some((connector, monitor)) = pick_monitor(output) else {
+            return false;
+        };
+        if !self.ensure_window(&connector, &monitor) {
+            return false;
+        }
+        self.cancel_timer();
+        let widgets = self.widgets.borrow();
+        let widgets = widgets.as_ref().unwrap();
+        match state {
+            DictationState::Listening {
+                seconds,
+                level,
+                muted,
+            } => {
+                apply_presentation(widgets, &dictation_presentation(seconds, level, muted));
+                widgets
+                    .hint
+                    .set_label("Super+D  Finish     Super+Shift+D  Cancel");
+            }
+            DictationState::Transcribing => {
+                widgets.icon.set_icon_name(Some("document-edit-symbolic"));
+                widgets.title.set_label("Transcribing…");
+                widgets.value.set_label("");
+                widgets.hint.set_label("Super+Shift+D  Cancel");
+                set_class(&widgets.window, "osd-muted", false);
+                widgets.bar.pulse();
+            }
+            DictationState::Idle => unreachable!(),
+        }
+        if !widgets.window.is_visible() {
+            widgets.window.present();
+        }
+        // Heartbeats stop if the recorder crashes or is killed mid-utterance.
+        self.schedule_hide(Duration::from_secs(2));
+        true
+    }
+
     /// Shows `content` on `output`, or the first monitor when none is known.
     pub fn show(&mut self, content: &OsdContent, output: Option<&str>) -> bool {
         let Some((connector, monitor)) = pick_monitor(output) else {
@@ -123,7 +198,7 @@ impl Osd {
             else {
                 return false;
             };
-            *widgets = Some(build_widgets(&application));
+            *widgets = Some(build_widgets(&application, self.dictation));
         }
         let widgets = widgets.as_mut().expect("widgets were just built");
         if widgets.output.as_deref() != Some(connector) {
@@ -193,7 +268,7 @@ fn pick_monitor(output: Option<&str>) -> Option<(String, gdk::Monitor)> {
     monitors.into_iter().next()
 }
 
-fn build_widgets(application: &gtk::Application) -> Widgets {
+fn build_widgets(application: &gtk::Application, dictation: bool) -> Widgets {
     let window = gtk::ApplicationWindow::builder()
         .application(application)
         .title("Vigil On-Screen Display")
@@ -201,11 +276,23 @@ fn build_widgets(application: &gtk::Application) -> Widgets {
     window.set_decorated(false);
     window.add_css_class("osd-window");
     window.init_layer_shell();
-    window.set_namespace(Some("vigil-osd"));
+    if dictation {
+        window.set_namespace(Some("vigil-dictation"));
+        window.add_css_class("dictation");
+    } else {
+        window.set_namespace(Some("vigil-osd"));
+    }
     window.set_layer(Layer::Overlay);
     window.set_keyboard_mode(KeyboardMode::None);
     window.set_anchor(Edge::Bottom, true);
-    window.set_margin(Edge::Bottom, OSD_BOTTOM_MARGIN);
+    window.set_margin(
+        Edge::Bottom,
+        if dictation {
+            OSD_BOTTOM_MARGIN + 80
+        } else {
+            OSD_BOTTOM_MARGIN
+        },
+    );
     window.set_exclusive_zone(-1);
     window.connect_realize(|window| {
         // Click-through: the display is informational only.
@@ -242,6 +329,12 @@ fn build_widgets(application: &gtk::Application) -> Widgets {
 
     column.append(&header);
     column.append(&bar);
+    let hint = gtk::Label::new(None);
+    if dictation {
+        hint.add_css_class("dictation-hint");
+        hint.set_xalign(0.0);
+        column.append(&hint);
+    }
     card.append(&icon);
     card.append(&column);
     window.set_child(Some(&card));
@@ -253,6 +346,7 @@ fn build_widgets(application: &gtk::Application) -> Widgets {
         bar,
         value,
         output: None,
+        hint,
     }
 }
 
@@ -282,6 +376,16 @@ fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, enabled: bool) {
 mod tests {
     use super::{countdown_presentation, level_presentation};
     use crate::OsdKind;
+
+    #[test]
+    fn dictation_caps_level_and_shows_muted_state() {
+        let p = super::dictation_presentation(8, 115, false);
+        assert_eq!(p.value, "0:08 / 0:29");
+        assert_eq!(p.fraction, 1.0);
+        let muted = super::dictation_presentation(22, 99, true);
+        assert_eq!(muted.fraction, 0.0);
+        assert_eq!(muted.title, "Microphone muted");
+    }
 
     #[test]
     fn volume_icon_follows_level_and_mute() {

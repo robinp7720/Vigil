@@ -110,6 +110,10 @@ pub enum ControlRequest {
         output: Option<String>,
     },
     OsdHide,
+    /// Live meter only. No audio, window name, or transcript is sent to Vigil.
+    Dictation {
+        state: DictationState,
+    },
     /// The player Vigil shows, so scripts and Luma agree on the active one.
     MediaGet,
     /// Controls `player`, or the player Vigil shows when it is omitted.
@@ -118,6 +122,14 @@ pub enum ControlRequest {
         #[serde(default)]
         player: Option<String>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum DictationState {
+    Listening { seconds: u8, level: u8, muted: bool },
+    Transcribing,
+    Idle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

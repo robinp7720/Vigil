@@ -221,6 +221,7 @@ impl TimerStore {
             | ControlRequest::PresentationGet
             | ControlRequest::PresentationSet { .. }
             | ControlRequest::OsdShow { .. }
+            | ControlRequest::Dictation { .. }
             | ControlRequest::OsdHide
             | ControlRequest::MediaGet
             | ControlRequest::MediaControl { .. } => {
