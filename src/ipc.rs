@@ -332,11 +332,29 @@ impl ControlSocket {
     where
         F: FnOnce(ControlRequest) -> Result<ControlResponse>,
     {
-        let (mut stream, _) = match self.listener.accept() {
-            Ok(accepted) => accepted,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
-            Err(error) => return Err(error).context("failed to accept control connection"),
+        let Some(connection) = self.try_accept()? else {
+            return Ok(false);
         };
+        connection.serve(handler)
+    }
+
+    pub(crate) fn try_accept(&self) -> Result<Option<ControlConnection>> {
+        match self.listener.accept() {
+            Ok((stream, _)) => Ok(Some(ControlConnection(stream))),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error).context("failed to accept control connection"),
+        }
+    }
+}
+
+pub(crate) struct ControlConnection(UnixStream);
+
+impl ControlConnection {
+    pub(crate) fn serve<F>(self, handler: F) -> Result<bool>
+    where
+        F: FnOnce(ControlRequest) -> Result<ControlResponse>,
+    {
+        let Self(mut stream) = self;
         stream
             .set_read_timeout(Some(TRY_SERVE_READ_TIMEOUT))
             .context("failed to set accepted control stream read timeout")?;

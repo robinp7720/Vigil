@@ -11,7 +11,7 @@ use crate::swipe::{SwipeFeed, parse_hyprland_swipe};
 use crate::{KeyboardLayoutOption, KeyboardLayoutState, StateUpdate};
 
 use super::{
-    BlockingEventReader, CommandEnv, CommandRunner, CompositorAction, CompositorAdapter, EventRead,
+    BlockingEventReader, CommandEnv, Commands, CompositorAction, CompositorAdapter, EventRead,
     EventReader, NormalizedState, PollingEventReader, RawWindow, StateTracker, reconnect_error,
 };
 
@@ -19,29 +19,31 @@ pub struct HyprlandAdapter {
     tracker: StateTracker,
     events: Box<dyn EventReader>,
     pending: VecDeque<StateUpdate>,
-    command_runner: CommandRunner,
-    command_env: CommandEnv,
+    commands: Commands,
     active_keyboard: Option<String>,
 }
 
 impl HyprlandAdapter {
     pub fn from_env(signature: &str) -> Result<Self> {
-        let snapshot = HyprSnapshotBundle {
-            monitors: read_hyprctl_json("monitors")?,
-            workspaces: read_hyprctl_json("workspaces")?,
-            clients: read_hyprctl_json("clients")?,
-            devices: read_hyprctl_json("devices")?,
-        };
+        let commands = Commands::hyprland(signature);
+        // Queue events during discovery so a hotplug cannot fall between
+        // the initial monitor query and the event subscription.
         let socket_path = std::env::var("XDG_RUNTIME_DIR")
             .map(|runtime| format!("{runtime}/hypr/{signature}/.socket2.sock"))
             .context("XDG_RUNTIME_DIR is not set for Hyprland")?;
         let stream = UnixStream::connect(&socket_path)
             .with_context(|| format!("failed to connect to Hyprland event socket {socket_path}"))?;
 
+        let snapshot = HyprSnapshotBundle {
+            monitors: read_hyprctl_json("monitors", &commands.env)?,
+            workspaces: read_hyprctl_json("workspaces", &commands.env)?,
+            clients: read_hyprctl_json("clients", &commands.env)?,
+            devices: read_hyprctl_json("devices", &commands.env)?,
+        };
         Self::from_sources(
             snapshot,
             Box::new(PollingEventReader::new(stream)),
-            Box::new(default_command_runner),
+            commands,
         )
     }
 
@@ -56,7 +58,10 @@ impl HyprlandAdapter {
             Box::new(BlockingEventReader::new(Box::new(Cursor::new(
                 events.as_bytes().to_vec(),
             )))),
-            Box::new(command_runner),
+            Commands {
+                env: Vec::new(),
+                run: Box::new(command_runner),
+            },
         )
         .expect("build Hyprland fixture adapter")
     }
@@ -64,7 +69,7 @@ impl HyprlandAdapter {
     fn from_sources(
         snapshot: HyprSnapshotBundle,
         events: Box<dyn EventReader>,
-        command_runner: CommandRunner,
+        commands: Commands,
     ) -> Result<Self> {
         let mut tracker = StateTracker::default();
         let active_keyboard = apply_snapshot(&mut tracker.state, snapshot)?;
@@ -72,8 +77,7 @@ impl HyprlandAdapter {
             tracker,
             events,
             pending: VecDeque::new(),
-            command_runner,
-            command_env: Vec::new(),
+            commands,
             active_keyboard,
         })
     }
@@ -94,45 +98,56 @@ impl CompositorAdapter for HyprlandAdapter {
     }
 
     fn execute(&mut self, action: CompositorAction) -> Result<()> {
+        self.commands
+            .execute_hyprland(action, self.active_keyboard.as_deref())
+    }
+}
+
+impl Commands {
+    pub(super) fn execute_hyprland(
+        &mut self,
+        action: CompositorAction,
+        active_keyboard: Option<&str>,
+    ) -> Result<()> {
         match action {
             CompositorAction::SwitchWorkspace { output, workspace } => {
-                (self.command_runner)(
+                (self.run)(
                     "hyprctl",
                     &[
                         "dispatch".to_string(),
                         format!("hl.dsp.focus({{ monitor = {output:?} }})"),
                     ],
-                    &self.command_env,
+                    &self.env,
                 )?;
-                (self.command_runner)(
+                (self.run)(
                     "hyprctl",
                     &[
                         "dispatch".to_string(),
                         format!("hl.dsp.focus({{ workspace = {workspace:?} }})"),
                     ],
-                    &self.command_env,
+                    &self.env,
                 )?;
             }
             CompositorAction::CycleWorkspace { output, direction } => {
-                (self.command_runner)(
+                (self.run)(
                     "hyprctl",
                     &[
                         "dispatch".to_string(),
                         format!("hl.dsp.focus({{ monitor = {output:?} }})"),
                     ],
-                    &self.command_env,
+                    &self.env,
                 )?;
                 let step = match direction {
                     crate::Direction::Previous => "e-1",
                     crate::Direction::Next => "e+1",
                 };
-                (self.command_runner)(
+                (self.run)(
                     "hyprctl",
                     &[
                         "dispatch".to_string(),
                         format!("hl.dsp.focus({{ workspace = {step:?} }})"),
                     ],
-                    &self.command_env,
+                    &self.env,
                 )?;
             }
             CompositorAction::FocusWindow { window_id, .. } => {
@@ -141,35 +156,34 @@ impl CompositorAdapter for HyprlandAdapter {
                 } else {
                     format!("address:{window_id}")
                 };
-                (self.command_runner)(
+                (self.run)(
                     "hyprctl",
                     &[
                         "dispatch".to_string(),
                         format!("hl.dsp.focus({{ window = {window:?} }})"),
                     ],
-                    &self.command_env,
+                    &self.env,
                 )?;
             }
-            CompositorAction::CycleKeyboardLayout => {
-                let Some(keyboard) = self.active_keyboard.clone() else {
-                    bail!("cannot cycle Hyprland keyboard layout without a known keyboard device");
+            CompositorAction::CycleKeyboardLayout
+            | CompositorAction::SelectKeyboardLayout { .. } => {
+                // The command-only backend needs no device query at startup.
+                let keyboard = match active_keyboard {
+                    Some(keyboard) => keyboard.to_owned(),
+                    None => {
+                        main_keyboard(read_hyprctl_json("devices", &self.env)?)
+                            .context("cannot switch Hyprland layout without a keyboard device")?
+                            .name
+                    }
                 };
-                (self.command_runner)(
-                    "hyprctl",
-                    &["switchxkblayout".to_string(), keyboard, "next".to_string()],
-                    &self.command_env,
-                )?;
-            }
-            CompositorAction::SelectKeyboardLayout { index } => {
-                let Some(keyboard) = self.active_keyboard.clone() else {
-                    bail!(
-                        "cannot select a Hyprland keyboard layout without a known keyboard device"
-                    );
+                let layout = match action {
+                    CompositorAction::SelectKeyboardLayout { index } => index.to_string(),
+                    _ => "next".to_string(),
                 };
-                (self.command_runner)(
+                (self.run)(
                     "hyprctl",
-                    &["switchxkblayout".to_string(), keyboard, index.to_string()],
-                    &self.command_env,
+                    &["switchxkblayout".to_string(), keyboard, layout],
+                    &self.env,
                 )?;
             }
         }
@@ -205,21 +219,25 @@ impl HyprlandAdapter {
                 continue;
             }
 
-            if let Some((event, payload)) = trimmed.split_once(">>")
-                && let Some(swipe) = parse_hyprland_swipe(event, payload)
-            {
-                SwipeFeed::global().apply(swipe);
-                continue;
-            }
-
-            // The fullscreen event has no window address. Refresh authoritative client
-            // state instead of guessing from focus (or treating repeated events as toggles).
-            if matches!(
-                trimmed.split_once(">>").map(|(event, _)| event),
-                Some("fullscreen" | "openwindow" | "closewindow")
-            ) {
-                let clients = read_hyprctl_json("clients").map_err(reconnect_error)?;
-                apply_clients(&mut self.tracker.state, clients);
+            if let Some((event, payload)) = trimmed.split_once(">>") {
+                if let Some(swipe) = parse_hyprland_swipe(event, payload) {
+                    SwipeFeed::global().apply(swipe);
+                    continue;
+                }
+                if topology_changed(&self.tracker.state, event, payload) {
+                    let monitors = read_hyprctl_json("monitors", &self.commands.env)
+                        .map_err(reconnect_error)?;
+                    let workspaces = read_hyprctl_json("workspaces", &self.commands.env)
+                        .map_err(reconnect_error)?;
+                    apply_topology(&mut self.tracker.state, monitors, workspaces);
+                }
+                // The fullscreen event has no window address. Refresh authoritative client
+                // state instead of guessing from focus (or treating repeated events as toggles).
+                if matches!(event, "fullscreen" | "openwindow" | "closewindow") {
+                    let clients = read_hyprctl_json("clients", &self.commands.env)
+                        .map_err(reconnect_error)?;
+                    apply_clients(&mut self.tracker.state, clients);
+                }
             }
             apply_event(
                 &mut self.tracker.state,
@@ -308,9 +326,75 @@ fn apply_snapshot(
     state: &mut NormalizedState,
     snapshot: HyprSnapshotBundle,
 ) -> Result<Option<String>> {
+    apply_topology(state, snapshot.monitors, snapshot.workspaces);
+    apply_clients(state, snapshot.clients);
+    let keyboard = main_keyboard(snapshot.devices);
+    if let Some(keyboard) = keyboard.as_ref() {
+        state.keyboard_layout = keyboard_layout_state(keyboard);
+    }
+    Ok(keyboard.map(|keyboard| keyboard.name))
+}
+
+fn main_keyboard(devices: HyprDevices) -> Option<HyprKeyboard> {
+    let mut keyboards = devices.keyboards;
+    keyboards
+        .iter()
+        .position(|keyboard| keyboard.main)
+        .map(|index| keyboards.remove(index))
+        .or_else(|| keyboards.into_iter().next())
+}
+
+// Hyprland emits legacy and v2 variants for one operation. Check the latest
+// authoritative assignment so that a burst of moves costs a single refresh.
+fn topology_changed(state: &NormalizedState, event: &str, payload: &str) -> bool {
+    match event {
+        "monitoradded" | "monitoraddedv2" | "monitorremoved" | "monitorremovedv2" => {
+            let name = if event.ends_with("v2") {
+                payload.split(',').nth(1).unwrap_or(payload)
+            } else {
+                payload
+            };
+            if event.starts_with("monitorremoved") {
+                state.outputs.contains_key(name)
+            } else {
+                !state.outputs.contains_key(name)
+                    || !state
+                        .workspaces
+                        .values()
+                        .any(|workspace| workspace.output == name)
+            }
+        }
+        "moveworkspace" | "moveworkspacev2" => {
+            let Some((workspace, output)) = payload.rsplit_once(',') else {
+                return true;
+            };
+            let current = if event.ends_with("v2") {
+                state
+                    .workspaces
+                    .get(workspace.split(',').next().unwrap_or_default())
+            } else {
+                state
+                    .workspaces
+                    .values()
+                    .find(|candidate| candidate.label == workspace)
+            };
+            current.is_none_or(|current| current.output != output)
+        }
+        _ => false,
+    }
+}
+
+fn apply_topology(
+    state: &mut NormalizedState,
+    monitors: Vec<HyprMonitor>,
+    workspaces: Vec<HyprWorkspace>,
+) {
+    state.outputs.clear();
+    state.workspaces.clear();
+    state.focused_output = None;
     let mut workspace_to_output = std::collections::BTreeMap::new();
 
-    for monitor in snapshot.monitors {
+    for monitor in monitors {
         state.ensure_output(&monitor.name);
         if let Some(output) = state.outputs.get_mut(&monitor.name) {
             output.last_window_id = monitor
@@ -327,12 +411,17 @@ fn apply_snapshot(
         );
     }
 
-    for workspace in snapshot.workspaces {
-        state.ensure_output(&workspace.monitor);
+    for workspace in workspaces {
+        // The two queries can straddle a disconnect. A stale workspace
+        // must never recreate an output absent from the monitor list.
+        if !state.outputs.contains_key(&workspace.monitor) {
+            continue;
+        }
         state.workspaces.insert(
             workspace.id.to_string(),
             super::RawWorkspace {
                 id: workspace.id.to_string(),
+                position: workspace.id,
                 label: workspace.name,
                 output: workspace.monitor.clone(),
                 active: workspace_to_output
@@ -343,19 +432,6 @@ fn apply_snapshot(
             },
         );
     }
-
-    apply_clients(state, snapshot.clients);
-
-    let mut keyboards = snapshot.devices.keyboards;
-    let keyboard = keyboards
-        .iter()
-        .position(|keyboard| keyboard.main)
-        .map(|index| keyboards.remove(index))
-        .or_else(|| keyboards.into_iter().next());
-    if let Some(keyboard) = keyboard.as_ref() {
-        state.keyboard_layout = keyboard_layout_state(keyboard);
-    }
-    Ok(keyboard.map(|keyboard| keyboard.name))
 }
 
 fn apply_clients(state: &mut NormalizedState, clients: Vec<HyprClient>) {
@@ -574,11 +650,15 @@ fn apply_event(
                 .next()
                 .filter(|value| !value.is_empty())
                 .unwrap_or(workspace_id);
+            if state.workspaces.contains_key(workspace_id) {
+                return Ok(());
+            }
             let output = state.focused_output.clone().unwrap_or_default();
             state.workspaces.insert(
                 workspace_id.to_string(),
                 super::RawWorkspace {
                     id: workspace_id.to_string(),
+                    position: workspace_id.parse().map_err(reconnect_error)?,
                     label: name.to_string(),
                     output,
                     active: false,
@@ -618,12 +698,15 @@ fn apply_event(
     Ok(())
 }
 
-fn read_hyprctl_json<T>(command: &str) -> Result<T>
+fn read_hyprctl_json<T>(command: &str, env: &CommandEnv) -> Result<T>
 where
     T: for<'de> Deserialize<'de>,
 {
     let output = crate::process::output(
-        Command::new("hyprctl").arg("-j").arg(command),
+        Command::new("hyprctl")
+            .arg("-j")
+            .arg(command)
+            .envs(env.iter().map(|(key, value)| (key, value))),
         crate::process::COMMAND_TIMEOUT,
         None,
     )
@@ -637,25 +720,4 @@ where
     let stdout = String::from_utf8(output.stdout).context("hyprctl JSON output was not UTF-8")?;
     serde_json::from_str(&stdout)
         .with_context(|| format!("failed to parse hyprctl -j {command} output"))
-}
-
-fn default_command_runner(program: &str, args: &[String], env: &CommandEnv) -> Result<()> {
-    let status = crate::process::output(
-        Command::new(program).args(args).envs(
-            env.iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())),
-        ),
-        crate::process::COMMAND_TIMEOUT,
-        None,
-    )
-    .with_context(|| {
-        format!(
-            "failed to execute compositor command: {program} {}",
-            args.join(" ")
-        )
-    })?;
-    if !status.status.success() {
-        bail!("compositor command failed: {program} {}", args.join(" "));
-    }
-    Ok(())
 }

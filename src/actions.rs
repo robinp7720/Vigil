@@ -1,6 +1,7 @@
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -9,8 +10,9 @@ use serde::Deserialize;
 
 use crate::{
     ActionIntent, BluetoothCommand, BluetoothControlClient, CompositorAction, CompositorAdapter,
-    ControlClient, ControlRequest, ControlResponse, Direction, MediaControlAction, PowerProfile,
-    detect_compositor,
+    ControlRequest, Direction, MediaControlAction, PowerProfile,
+    compositor::{CompositorExecutor, compositor_executor},
+    timers::TimerController,
 };
 
 pub trait ActionBackend: Send {
@@ -70,20 +72,24 @@ pub struct ActionRequest {
 
 pub struct ActionRouter<B> {
     backend: B,
-    power_profile: PowerProfile,
+    power_profile: Arc<Mutex<PowerProfile>>,
 }
 
 impl<B> ActionRouter<B> {
     pub fn new(backend: B) -> Self {
         Self {
             backend,
-            power_profile: PowerProfile::Balanced,
+            power_profile: Arc::new(Mutex::new(PowerProfile::Balanced)),
         }
     }
 
-    pub fn with_power_profile_state(mut self, power_profile: PowerProfile) -> Self {
-        self.power_profile = power_profile;
+    pub fn with_power_profile_state(self, power_profile: PowerProfile) -> Self {
+        *self.power_profile.lock().unwrap() = power_profile;
         self
+    }
+
+    pub(crate) fn power_profile_state(&self) -> Arc<Mutex<PowerProfile>> {
+        self.power_profile.clone()
     }
 }
 
@@ -169,16 +175,16 @@ impl<B: ActionBackend> ActionRouter<B> {
                 .backend
                 .execute_service_command(brightness_process(&device, percent)),
             ActionIntent::CyclePowerProfile { direction } => {
-                let next = cycle_power_profile(&self.power_profile, direction);
+                let next = cycle_power_profile(&self.power_profile.lock().unwrap(), direction);
                 self.backend
                     .execute_service_command(power_profile_process(&next))?;
-                self.power_profile = next;
+                *self.power_profile.lock().unwrap() = next;
                 Ok(())
             }
             ActionIntent::SetPowerProfile { profile } => {
                 self.backend
                     .execute_service_command(power_profile_process(&profile))?;
-                self.power_profile = profile;
+                *self.power_profile.lock().unwrap() = profile;
                 Ok(())
             }
             ActionIntent::OpenCalendar => self
@@ -275,8 +281,8 @@ where
 }
 
 pub struct SystemActionBackend {
-    compositor: Box<dyn CompositorAdapter>,
-    control_client: ControlClient,
+    compositor: CompositorExecutor,
+    timers: TimerController,
     bluetooth: BluetoothControlClient,
     cancelled: std::sync::Arc<AtomicBool>,
 }
@@ -287,7 +293,7 @@ impl SystemActionBackend {
         self
     }
 
-    pub fn from_env(bluetooth: BluetoothControlClient) -> Result<Self> {
+    pub fn from_env(bluetooth: BluetoothControlClient, timers: TimerController) -> Result<Self> {
         let env = std::env::vars().collect::<Vec<_>>();
         let env_refs = env
             .iter()
@@ -295,21 +301,21 @@ impl SystemActionBackend {
             .collect::<Vec<_>>();
 
         Ok(Self {
-            compositor: detect_compositor(&env_refs)?,
-            control_client: ControlClient::new()?,
+            compositor: compositor_executor(&env_refs)?,
+            timers,
             bluetooth,
             cancelled: Default::default(),
         })
     }
 
     pub fn from_parts(
-        compositor: Box<dyn CompositorAdapter>,
-        control_client: ControlClient,
+        mut compositor: Box<dyn CompositorAdapter>,
+        timers: TimerController,
         bluetooth: BluetoothControlClient,
     ) -> Self {
         Self {
-            compositor,
-            control_client,
+            compositor: Box::new(move |action| compositor.execute(action)),
+            timers,
             bluetooth,
             cancelled: Default::default(),
         }
@@ -318,7 +324,7 @@ impl SystemActionBackend {
 
 impl ActionBackend for SystemActionBackend {
     fn execute_compositor(&mut self, action: CompositorAction) -> Result<()> {
-        self.compositor.execute(action)
+        (self.compositor)(action)
     }
 
     fn execute_service_command(&mut self, spec: ProcessSpec) -> Result<()> {
@@ -338,21 +344,7 @@ impl ActionBackend for SystemActionBackend {
     }
 
     fn control_timer(&mut self, request: ControlRequest) -> Result<()> {
-        match self.control_client.send(&request)? {
-            ControlResponse::Accepted
-            | ControlResponse::Timers { .. }
-            | ControlResponse::Contexts { .. }
-            | ControlResponse::Notifications { .. }
-            | ControlResponse::Presentation { .. }
-            | ControlResponse::Lockscreen { .. }
-            | ControlResponse::Media { .. }
-            | ControlResponse::ActionResult { success: true, .. } => Ok(()),
-            ControlResponse::ActionResult {
-                success: false,
-                message,
-            } => bail!(message.unwrap_or_else(|| "action failed".to_string())),
-            ControlResponse::Error { message } => bail!(message),
-        }
+        self.timers.apply(&request).map(|_| ())
     }
 }
 
@@ -688,6 +680,24 @@ mod tests {
             ]
         );
         assert_no_shell_expansion(&commands);
+    }
+
+    #[test]
+    fn power_profile_scroll_uses_a_late_power_snapshot() {
+        let state = SpyState::default_shared();
+        let mut router = ActionRouter::new(SpyBackend::new(state.clone()));
+        let observed = router.power_profile_state();
+        *observed.lock().unwrap() = PowerProfile::PowerSaver;
+        assert_eq!(
+            router.execute(ActionIntent::CyclePowerProfile {
+                direction: Direction::Next
+            }),
+            ActionResult::Completed
+        );
+        assert_eq!(
+            state.lock().unwrap().service_commands,
+            vec![ProcessSpec::new("powerprofilesctl", ["set", "balanced"])]
+        );
     }
 
     #[test]

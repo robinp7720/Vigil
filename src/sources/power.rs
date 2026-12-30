@@ -79,10 +79,11 @@ pub fn battery_severity(
 pub fn spawn_power_source(
     sender: Sender<StateUpdate>,
     cancelled: Arc<AtomicBool>,
+    retry: Duration,
 ) -> thread::JoinHandle<()> {
     spawn_profile_watcher(sender.clone(), cancelled.clone());
     let mut connection = None;
-    SourceSupervisor::spawn(cancelled.clone(), POWER_POLL_INTERVAL, move || {
+    SourceSupervisor::spawn_with_retry(cancelled.clone(), POWER_POLL_INTERVAL, retry, move || {
         if connection.is_none() {
             connection = Connection::system().ok();
         }

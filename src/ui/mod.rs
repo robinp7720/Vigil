@@ -25,7 +25,7 @@ use std::sync::{
     mpsc::{self, Receiver, Sender, TryRecvError},
 };
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use gtk::glib;
@@ -43,6 +43,7 @@ use crate::{
     reload_runtime_config, spawn_action_worker, spawn_audio_source, spawn_bluetooth_source,
     spawn_brightness_source, spawn_calendar_agenda_source, spawn_clock_source, spawn_media_source,
     spawn_network_source, spawn_notification_server, spawn_power_source, spawn_resource_source,
+    timers::TimerController,
 };
 
 pub use surface::{PrimarySurface, ReducedSurface, SurfaceRegistry, surface_specs};
@@ -50,9 +51,7 @@ pub use surface::{PrimarySurface, ReducedSurface, SurfaceRegistry, surface_specs
 const UI_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 const CONTROL_SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const TIMER_TICK_INTERVAL: Duration = Duration::from_secs(1);
-const COMPOSITOR_RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 const CONTROL_UI_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
-const INITIAL_DRAIN_WINDOW: Duration = Duration::from_millis(150);
 static RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 pub struct BarApplication {
@@ -74,6 +73,7 @@ struct UiRuntime {
     state_rx: Receiver<StateUpdate>,
     completion_rx: Receiver<ActionCompletion>,
     action_tx: Sender<ActionRequest>,
+    power_profile: Arc<Mutex<crate::PowerProfile>>,
     control_rx: Receiver<UiControlRequest>,
     control_wakeup: Option<UnixDatagram>,
     update_wakeup: Option<UnixDatagram>,
@@ -453,6 +453,9 @@ fn preview_snapshot(connectors: &[String], scenario: &str, now_epoch: i64) -> cr
 impl RuntimeHandles {
     fn shutdown(self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        for handle in &self.joins {
+            handle.thread().unpark();
+        }
         for handle in self.joins {
             if let Err(error) = handle.join() {
                 warn!("worker panicked during shutdown: {:?}", error);
@@ -552,6 +555,9 @@ fn install_ui_loop(
     });
 
     let mut runtime = state.borrow_mut();
+    // Use whatever is ready now. The relay wakes GTK for later discoveries,
+    // including the very first output if the compositor is still starting.
+    drain_updates(&mut runtime, current_epoch());
     let snapshot = runtime.store.snapshot().clone();
     let config = runtime.config.clone();
     let action_tx = runtime.action_tx.clone();
@@ -602,6 +608,9 @@ fn drain_updates(runtime: &mut UiRuntime, now_epoch: i64) -> bool {
                 }
             }
             Ok(update) => {
+                if let StateUpdate::System(SystemUpdate::Power(power)) = &update {
+                    *runtime.power_profile.lock().unwrap() = power.profile.clone();
+                }
                 dirty |= runtime.store.apply(update, now_epoch);
             }
             Err(TryRecvError::Empty) => break,
@@ -688,31 +697,50 @@ fn start_runtime(config: AppConfig, config_path: &Path) -> Result<(UiRuntime, Ru
     let update_waker = Arc::new(update_waker);
     let (state_tx, state_rx, state_relay) =
         wake_channel::<StateUpdate>(update_waker.clone(), cancelled.clone());
-    let timer_store = Arc::new(Mutex::new(TimerStore::load(current_epoch())?));
+    let timers = TimerController::new(TimerStore::load(current_epoch())?, state_tx.clone());
     let (control_tx, control_rx) = mpsc::channel::<UiControlRequest>();
     let (control_wakeup_rx, control_wakeup_tx) = UnixDatagram::pair()?;
     control_wakeup_rx.set_nonblocking(true)?;
     control_wakeup_tx.set_nonblocking(true)?;
-    let (bluetooth, bluetooth_join) =
-        spawn_bluetooth_source(state_tx.clone(), Arc::clone(&cancelled));
+    let (bluetooth, bluetooth_join) = spawn_bluetooth_source(
+        state_tx.clone(),
+        Arc::clone(&cancelled),
+        Duration::from_secs(config.retry_backoff.bluetooth_seconds),
+    );
     let mut joins = vec![
         state_relay,
-        spawn_compositor_worker(state_tx.clone(), Arc::clone(&cancelled)),
+        spawn_compositor_worker(
+            state_tx.clone(),
+            Arc::clone(&cancelled),
+            Duration::from_secs(config.retry_backoff.compositor_seconds),
+        ),
         spawn_resource_source(state_tx.clone(), Arc::clone(&cancelled)),
         crate::sources::storage::spawn_storage_source(state_tx.clone(), Arc::clone(&cancelled)),
         crate::spawn_ai_usage_source(state_tx.clone(), Arc::clone(&cancelled)),
-        spawn_power_source(state_tx.clone(), Arc::clone(&cancelled)),
-        spawn_network_source(state_tx.clone(), Arc::clone(&cancelled)),
-        bluetooth_join,
-        spawn_audio_source(state_tx.clone(), Arc::clone(&cancelled)),
-        spawn_brightness_source(state_tx.clone(), Arc::clone(&cancelled)),
-        spawn_media_source(state_tx.clone(), Arc::clone(&cancelled)),
-        spawn_clock_source(state_tx.clone(), Arc::clone(&cancelled)),
-        spawn_timer_tick_worker(
+        spawn_power_source(
             state_tx.clone(),
             Arc::clone(&cancelled),
-            Arc::clone(&timer_store),
+            Duration::from_secs(config.retry_backoff.power_seconds),
         ),
+        spawn_network_source(
+            state_tx.clone(),
+            Arc::clone(&cancelled),
+            Duration::from_secs(config.retry_backoff.network_seconds),
+        ),
+        bluetooth_join,
+        spawn_audio_source(state_tx.clone(), Arc::clone(&cancelled)),
+        spawn_brightness_source(
+            state_tx.clone(),
+            Arc::clone(&cancelled),
+            Duration::from_secs(config.retry_backoff.brightness_seconds),
+        ),
+        spawn_media_source(
+            state_tx.clone(),
+            Arc::clone(&cancelled),
+            Duration::from_secs(config.retry_backoff.media_seconds),
+        ),
+        spawn_clock_source(state_tx.clone(), Arc::clone(&cancelled)),
+        spawn_timer_tick_worker(Arc::clone(&cancelled), timers.clone()),
     ];
     let notification_control = if config.notifications.enabled {
         let (control, handle) = spawn_notification_server(
@@ -728,7 +756,7 @@ fn start_runtime(config: AppConfig, config_path: &Path) -> Result<(UiRuntime, Ru
     joins.push(spawn_control_socket_server(
         state_tx.clone(),
         Arc::clone(&cancelled),
-        Arc::clone(&timer_store),
+        timers.clone(),
         control_tx,
         control_wakeup_tx,
         notification_control.clone(),
@@ -769,14 +797,13 @@ fn start_runtime(config: AppConfig, config_path: &Path) -> Result<(UiRuntime, Ru
         }
     }
 
-    let mut store = StateStore::new(config.freshness.clone());
-    let mut activity_tracker = ActivityTracker::new(config.thresholds.work_completed_seconds);
-    seed_initial_state(&state_rx, &mut store, &mut activity_tracker);
+    let store = StateStore::new(config.freshness.clone());
+    let activity_tracker = ActivityTracker::new(config.thresholds.work_completed_seconds);
 
     let router = ActionRouter::new(
-        SystemActionBackend::from_env(bluetooth)?.with_cancellation(cancelled.clone()),
-    )
-    .with_power_profile_state(store.snapshot().system.power.profile.clone());
+        SystemActionBackend::from_env(bluetooth, timers)?.with_cancellation(cancelled.clone()),
+    );
+    let power_profile = router.power_profile_state();
     let (completion_tx, completion_rx, completion_relay) =
         wake_channel(update_waker.clone(), cancelled.clone());
     joins.push(completion_relay);
@@ -799,6 +826,7 @@ fn start_runtime(config: AppConfig, config_path: &Path) -> Result<(UiRuntime, Ru
             state_rx,
             completion_rx,
             action_tx,
+            power_profile,
             control_rx,
             control_wakeup: Some(control_wakeup_rx),
             update_wakeup: Some(update_wakeup),
@@ -809,40 +837,6 @@ fn start_runtime(config: AppConfig, config_path: &Path) -> Result<(UiRuntime, Ru
         },
         RuntimeHandles { cancelled, joins },
     ))
-}
-
-fn seed_initial_state(
-    state_rx: &Receiver<StateUpdate>,
-    store: &mut StateStore,
-    activity_tracker: &mut ActivityTracker,
-) {
-    let deadline = Instant::now() + INITIAL_DRAIN_WINDOW;
-
-    loop {
-        let now_epoch = current_epoch();
-        match state_rx.try_recv() {
-            Ok(StateUpdate::Activity(update)) => {
-                if activity_tracker.apply(update, now_epoch) {
-                    let activities = activity_tracker
-                        .snapshot()
-                        .items
-                        .into_values()
-                        .collect::<Vec<_>>();
-                    let _ = store.apply(
-                        StateUpdate::Activity(ActivityUpdate::Snapshot(activities)),
-                        now_epoch,
-                    );
-                }
-            }
-            Ok(update) => {
-                let _ = store.apply(update, now_epoch);
-            }
-            Err(TryRecvError::Empty) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-        }
-    }
 }
 
 fn prune_completed_activities(runtime: &mut UiRuntime, now_epoch: i64) -> bool {
@@ -865,6 +859,7 @@ fn prune_completed_activities(runtime: &mut UiRuntime, now_epoch: i64) -> bool {
 fn spawn_compositor_worker(
     sender: Sender<StateUpdate>,
     cancelled: Arc<AtomicBool>,
+    retry_interval: Duration,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         while !cancelled.load(Ordering::Relaxed) {
@@ -927,7 +922,7 @@ fn spawn_compositor_worker(
             if cancelled.load(Ordering::Relaxed) {
                 break;
             }
-            if !wait_for_cancellation(&cancelled, COMPOSITOR_RECONNECT_INTERVAL) {
+            if !crate::sources::sleep_with_cancellation(retry_interval, &cancelled) {
                 break;
             }
         }
@@ -937,7 +932,7 @@ fn spawn_compositor_worker(
 fn spawn_control_socket_server(
     sender: Sender<StateUpdate>,
     cancelled: Arc<AtomicBool>,
-    timer_store: Arc<Mutex<TimerStore>>,
+    timer_store: TimerController,
     control_tx: Sender<UiControlRequest>,
     control_wakeup: UnixDatagram,
     notification_control: Option<NotificationControl>,
@@ -946,61 +941,86 @@ fn spawn_control_socket_server(
     socket.set_nonblocking(true)?;
 
     Ok(thread::spawn(move || {
-        while !cancelled.load(Ordering::Relaxed) {
-            match socket.wait_for_request(CONTROL_SOCKET_POLL_INTERVAL) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(error) => {
-                    warn!("control socket wait failed: {error:#}");
-                    if !wait_for_cancellation(&cancelled, CONTROL_SOCKET_POLL_INTERVAL) {
-                        break;
+        // Waiting for an action completion must not block accepting independent
+        // timer commands, status queries or the next activity notification.
+        let (tx, rx) = mpsc::sync_channel::<crate::ipc::ControlConnection>(16);
+        let rx = std::sync::Mutex::new(rx);
+        thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    loop {
+                        let Ok(connection) = rx.lock().unwrap().recv() else {
+                            break;
+                        };
+                        if cancelled.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Err(error) = connection.serve(|request| {
+                            handle_control_request(
+                                request,
+                                &sender,
+                                &timer_store,
+                                &control_tx,
+                                &control_wakeup,
+                                notification_control.as_ref(),
+                            )
+                        }) {
+                            warn!("control socket error: {error:#}");
+                        }
                     }
-                    continue;
+                });
+            }
+            while !cancelled.load(Ordering::Relaxed) {
+                match socket
+                    .wait_for_request(CONTROL_SOCKET_POLL_INTERVAL)
+                    .and_then(|ready| if ready { socket.try_accept() } else { Ok(None) })
+                {
+                    Ok(Some(connection)) => {
+                        if tx.send(connection).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!("control socket wait failed: {error:#}");
+                        thread::park_timeout(CONTROL_SOCKET_POLL_INTERVAL);
+                    }
                 }
             }
-            match socket.try_serve_once(|request| {
-                handle_control_request(
-                    request,
-                    &sender,
-                    &timer_store,
-                    &control_tx,
-                    &control_wakeup,
-                    notification_control.as_ref(),
-                )
-            }) {
-                Ok(true) => {}
-                Ok(false) => {}
-                Err(error) => {
-                    warn!("control socket error: {error:#}");
-                    if !wait_for_cancellation(&cancelled, CONTROL_SOCKET_POLL_INTERVAL) {
-                        break;
-                    }
-                }
-            }
-        }
+            drop(tx);
+        });
     }))
 }
 
 fn handle_control_request(
     request: ControlRequest,
     sender: &Sender<StateUpdate>,
-    timer_store: &Arc<Mutex<TimerStore>>,
+    timer_store: &TimerController,
     control_tx: &Sender<UiControlRequest>,
     control_wakeup: &UnixDatagram,
     notification_control: Option<&NotificationControl>,
 ) -> Result<ControlResponse> {
     match request {
+        // A follow-up pause can arrive before GTK consumes the start
+        // update. Validate and apply the action under the same store lock.
+        ControlRequest::ContextExecute {
+            action:
+                ContextAction::PauseTimer { .. }
+                | ContextAction::ResumeTimer { .. }
+                | ContextAction::CancelTimer { .. },
+        } => {
+            let result = timer_store.apply(&request);
+            Ok(ControlResponse::ActionResult {
+                success: result.is_ok(),
+                message: result.err().map(|error| error.to_string()),
+            })
+        }
         ControlRequest::TimerStart { .. }
         | ControlRequest::TimerPause { .. }
         | ControlRequest::TimerResume { .. }
         | ControlRequest::TimerCancel { .. }
         | ControlRequest::TimerList => {
-            let now_epoch = current_epoch();
-            let timers = timer_store
-                .lock()
-                .map_err(|_| anyhow!("timer store lock poisoned"))?
-                .apply(&request, now_epoch)?;
-            let _ = sender.send(StateUpdate::System(SystemUpdate::Timers(timers.clone())));
+            let timers = timer_store.apply(&request)?;
             Ok(ControlResponse::Timers { timers })
         }
         ControlRequest::ActivityStart {
@@ -1254,33 +1274,16 @@ fn drain_control_requests(runtime: &mut UiRuntime) {
     }
 }
 
-fn spawn_timer_tick_worker(
-    sender: Sender<StateUpdate>,
-    cancelled: Arc<AtomicBool>,
-    timer_store: Arc<Mutex<TimerStore>>,
-) -> JoinHandle<()> {
+fn spawn_timer_tick_worker(cancelled: Arc<AtomicBool>, timers: TimerController) -> JoinHandle<()> {
     thread::spawn(move || {
         while !cancelled.load(Ordering::Relaxed) {
-            let now_epoch = current_epoch();
-            match timer_store
-                .lock()
-                .map_err(|_| anyhow!("timer store lock poisoned"))
-                .and_then(|mut store| store.snapshot(now_epoch))
-            {
-                Ok(timers) => {
-                    if sender
-                        .send(StateUpdate::System(SystemUpdate::Timers(timers)))
-                        .is_err()
-                    {
-                        cancelled.store(true, Ordering::Relaxed);
-                        return;
-                    }
+            match timers.tick() {
+                Ok(false) => thread::park(),
+                Ok(true) => thread::park_timeout(TIMER_TICK_INTERVAL),
+                Err(error) => {
+                    warn!("timer tick error: {error:#}");
+                    thread::park_timeout(TIMER_TICK_INTERVAL);
                 }
-                Err(error) => warn!("timer tick error: {error:#}"),
-            }
-
-            if !wait_for_cancellation(&cancelled, TIMER_TICK_INTERVAL) {
-                break;
             }
         }
     })
@@ -1403,18 +1406,6 @@ fn install_sighup_handler() -> Result<()> {
     }
 
     Ok(())
-}
-
-fn wait_for_cancellation(cancelled: &AtomicBool, duration: Duration) -> bool {
-    let deadline = Instant::now() + duration;
-    while Instant::now() < deadline {
-        if cancelled.load(Ordering::Relaxed) {
-            return false;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        thread::sleep(remaining.min(Duration::from_millis(25)));
-    }
-    !cancelled.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]

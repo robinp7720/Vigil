@@ -1265,10 +1265,7 @@ case "$*" in
   "msg --json event-stream")
     exit 0
     ;;
-  "msg action focus-monitor DP-2")
-    exit 0
-    ;;
-  "msg action focus-workspace 2")
+  "msg action focus-window --id 300")
     exit 0
     ;;
   *)
@@ -1301,11 +1298,11 @@ esac
     let mut adapter = NiriAdapter::from_env(&expected_socket.display().to_string())
         .expect("from_env should use selected socket");
     adapter
-        .execute(CompositorAction::SwitchWorkspace {
+        .execute(CompositorAction::FocusWindow {
             output: "DP-2".to_string(),
-            workspace: "2".to_string(),
+            window_id: "300".to_string(),
         })
-        .expect("switch workspace");
+        .expect("focus window");
     drop(adapter);
 
     let log = fs::read_to_string(&log_path).expect("read fake niri log");
@@ -1339,12 +1336,6 @@ fn compositor_niri_actions_use_direct_argv() {
     );
 
     adapter
-        .execute(CompositorAction::SwitchWorkspace {
-            output: "DP-2".to_string(),
-            workspace: "2".to_string(),
-        })
-        .expect("switch workspace");
-    adapter
         .execute(CompositorAction::FocusWindow {
             output: "DP-1".to_string(),
             window_id: "300".to_string(),
@@ -1366,24 +1357,6 @@ fn compositor_niri_actions_use_direct_argv() {
     assert_eq!(
         recorded.lock().unwrap().as_slice(),
         &[
-            (
-                "niri".to_string(),
-                vec![
-                    "msg".to_string(),
-                    "action".to_string(),
-                    "focus-monitor".to_string(),
-                    "DP-2".to_string(),
-                ],
-            ),
-            (
-                "niri".to_string(),
-                vec![
-                    "msg".to_string(),
-                    "action".to_string(),
-                    "focus-workspace".to_string(),
-                    "2".to_string(),
-                ],
-            ),
             (
                 "niri".to_string(),
                 vec![
@@ -1584,4 +1557,133 @@ fn compositor_fullscreen_events_refresh_clients_instead_of_guessing_from_focus()
         panic!("expected close update");
     };
     assert!(outputs.iter().all(|output| !output.fullscreen));
+}
+
+#[test]
+fn compositor_niri_reorders_named_workspaces_and_drops_removed_outputs() {
+    let mut workspaces = serde_json::json!([
+        {"id": 1, "idx": 2, "name": "One", "output": "DP-1", "is_urgent": false, "is_active": false, "is_focused": false},
+        {"id": 312, "idx": 1, "name": "Two", "output": "DP-1", "is_urgent": false, "is_active": true, "is_focused": true},
+        {"id": 3, "idx": 1, "output": "DP-2", "is_urgent": false, "is_active": true, "is_focused": false}
+    ]);
+    let initial = workspaces.to_string();
+    workspaces[0]["idx"] = 1.into();
+    workspaces[1]["idx"] = 2.into();
+    workspaces.as_array_mut().unwrap().pop();
+    let event = serde_json::json!({"WorkspacesChanged": {"workspaces": workspaces}});
+    let mut adapter = NiriAdapter::new_for_test(
+        include_str!("fixtures/niri-snapshot-outputs.json"),
+        &initial,
+        "[]",
+        include_str!("fixtures/niri-snapshot-keyboard-layouts.json"),
+        &event.to_string(),
+        |_, _, _| Ok(()),
+    );
+    let initial = adapter.initial_snapshot().unwrap();
+    let StateUpdate::Outputs(outputs) = &initial[0] else {
+        panic!("missing outputs")
+    };
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0].workspaces[0].id, "312");
+    assert_eq!(outputs[0].workspaces[0].label, "Two");
+    let StateUpdate::Outputs(outputs) = adapter.next_update().unwrap() else {
+        panic!("missing outputs")
+    };
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].workspaces[0].id, "1");
+    assert_eq!(outputs[0].workspaces[0].label, "One");
+    assert!(outputs[0].workspaces[1].active);
+}
+
+#[test]
+fn compositor_hyprland_refreshes_hotplug_and_moves_once_per_event_pair() {
+    let _env_guard = env_lock().lock().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    write_script(
+        &directory.path().join("hyprctl"),
+        r#"#!/bin/sh
+set -eu
+[ "$1" = -j ]
+cd "$(dirname "$0")"
+echo "$2" >> log
+cat "$2"
+"#,
+    );
+    let _path = EnvGuard::set(
+        "PATH",
+        &format!(
+            "{}:{}",
+            directory.path().display(),
+            std::env::var("PATH").unwrap()
+        ),
+    );
+    let snapshot = include_str!("fixtures/hyprland-snapshot.json");
+    let mut topology: serde_json::Value = serde_json::from_str(snapshot).unwrap();
+    let write = |data: &serde_json::Value| {
+        for key in ["monitors", "workspaces"] {
+            fs::write(directory.path().join(key), data[key].to_string()).unwrap();
+        }
+    };
+    let mut adapter = HyprlandAdapter::new_for_test(
+        snapshot,
+        concat!(
+            "monitorremoved>>DP-2\nmonitorremovedv2>>2,DP-2,External\n",
+            "monitoraddedv2>>2,DP-2,External\nmonitoradded>>DP-2\n",
+            "moveworkspace>>3,DP-2\nmoveworkspacev2>>3,3,DP-2\n",
+        ),
+        |_, _, _| Ok(()),
+    );
+    adapter.initial_snapshot().unwrap();
+    let removed = topology["monitors"].as_array_mut().unwrap().pop().unwrap();
+    topology["monitors"][0]["focused"] = true.into();
+    // Simulate a workspace snapshot lagging behind the monitor disconnect.
+    write(&topology);
+    let StateUpdate::Outputs(outputs) = adapter.next_update().unwrap() else {
+        panic!("missing removal")
+    };
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].name, "DP-1");
+    assert_eq!(
+        adapter.next_update().unwrap(),
+        StateUpdate::FocusedOutput(Some("DP-1".into()))
+    );
+    topology["monitors"].as_array_mut().unwrap().push(removed);
+    topology["monitors"][1]["focused"] = false.into();
+    write(&topology);
+    let StateUpdate::Outputs(outputs) = adapter.next_update().unwrap() else {
+        panic!("missing reattachment")
+    };
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[1].windows[0].id, "200");
+    topology["workspaces"][1]["monitor"] = "DP-2".into();
+    write(&topology);
+    let StateUpdate::Outputs(outputs) = adapter.next_update().unwrap() else {
+        panic!("missing move")
+    };
+    assert_eq!(outputs[0].workspaces.len(), 1);
+    assert_eq!(outputs[1].workspaces[1].id, "3");
+    assert!(
+        adapter.next_update().is_err(),
+        "expected EOF after repeated event"
+    );
+    assert_eq!(
+        fs::read_to_string(directory.path().join("log")).unwrap(),
+        "monitors\nworkspaces\n".repeat(3)
+    );
+}
+
+#[test]
+fn compositor_empty_snapshot_clears_previous_outputs_and_focus_on_reconnect() {
+    let mut adapter = HyprlandAdapter::new_for_test(
+        r#"{"monitors":[],"workspaces":[],"clients":[],"devices":{"keyboards":[]}}"#,
+        "",
+        |_, _, _| Ok(()),
+    );
+    assert_eq!(
+        adapter.initial_snapshot().unwrap(),
+        vec![
+            StateUpdate::Outputs(vec![]),
+            StateUpdate::FocusedOutput(None)
+        ]
+    );
 }

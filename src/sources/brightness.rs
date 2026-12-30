@@ -69,9 +69,13 @@ fn publish_brightness_snapshot(
 pub fn spawn_brightness_source(
     sender: Sender<StateUpdate>,
     cancelled: Arc<AtomicBool>,
+    retry: Duration,
 ) -> thread::JoinHandle<()> {
-    super::SourceSupervisor::spawn(cancelled.clone(), BRIGHTNESS_POLL_INTERVAL, move || {
-        match publish_brightness_snapshot(&sender, &cancelled) {
+    super::SourceSupervisor::spawn_with_retry(
+        cancelled.clone(),
+        BRIGHTNESS_POLL_INTERVAL,
+        retry,
+        move || match publish_brightness_snapshot(&sender, &cancelled) {
             Ok(()) => Ok(true),
             Err(error) => {
                 let _ = sender.send(StateUpdate::Health {
@@ -82,8 +86,8 @@ pub fn spawn_brightness_source(
                 });
                 Err(error)
             }
-        }
-    })
+        },
+    )
 }
 
 #[cfg(test)]

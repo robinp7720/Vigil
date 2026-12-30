@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    mpsc::{self, Receiver, Sender, TryRecvError},
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,8 +32,6 @@ const BLUEZ_ADAPTER_INTERFACE: &str = "org.bluez.Adapter1";
 const BLUEZ_DEVICE_INTERFACE: &str = "org.bluez.Device1";
 const BLUEZ_BATTERY_INTERFACE: &str = "org.bluez.Battery1";
 const BAR_AGENT_PATH: &str = "/me/robindecker/Vigil/BluetoothAgent";
-const BLUETOOTH_RESTART_DELAY: Duration = Duration::from_secs(1);
-const CONTROLLER_POLL: Duration = Duration::from_millis(80);
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(60);
 const NEARBY_TTL: Duration = Duration::from_secs(30);
 
@@ -54,6 +52,7 @@ pub enum BluetoothCommand {
 
 #[derive(Clone)]
 pub struct BluetoothControlClient {
+    worker: thread::Thread,
     sender: Sender<BluetoothCommand>,
 }
 
@@ -61,7 +60,9 @@ impl BluetoothControlClient {
     pub fn send(&self, command: BluetoothCommand) -> Result<()> {
         self.sender
             .send(command)
-            .context("Bluetooth controller is unavailable")
+            .context("Bluetooth controller is unavailable")?;
+        self.worker.unpark();
+        Ok(())
     }
 }
 
@@ -116,6 +117,7 @@ struct PairingBroker {
     pending: Mutex<Option<PendingPairing>>,
     active_pairs: Mutex<HashSet<String>>,
     events: Sender<InternalEvent>,
+    worker: thread::Thread,
 }
 
 impl PairingBroker {
@@ -125,6 +127,13 @@ impl PairingBroker {
             pending: Mutex::new(None),
             active_pairs: Mutex::new(HashSet::new()),
             events,
+            worker: thread::current(),
+        }
+    }
+
+    fn emit(&self, event: InternalEvent) {
+        if self.events.send(event).is_ok() {
+            self.worker.unpark();
         }
     }
 
@@ -159,7 +168,7 @@ impl PairingBroker {
             .lock()
             .unwrap()
             .take_if(|pending| pending.id == id);
-        let _ = self.events.send(InternalEvent::PromptClosed(id));
+        self.emit(InternalEvent::PromptClosed(id));
         match answer {
             Some(BluetoothPairingResponse::Reject) => {
                 Err(AgentError::Rejected("Pairing rejected".to_string()))
@@ -182,16 +191,14 @@ impl PairingBroker {
             response: sender,
         }) {
             let _ = previous.response.try_send(None);
-            let _ = self.events.send(InternalEvent::PromptClosed(previous.id));
+            self.emit(InternalEvent::PromptClosed(previous.id));
         }
-        let _ = self
-            .events
-            .send(InternalEvent::PromptOpened(BluetoothPairingPrompt {
-                id,
-                address,
-                device_name: String::new(),
-                kind,
-            }));
+        self.emit(InternalEvent::PromptOpened(BluetoothPairingPrompt {
+            id,
+            address,
+            device_name: String::new(),
+            kind,
+        }));
         let broker = Arc::downgrade(self);
         thread::spawn(move || {
             thread::sleep(PAIRING_TIMEOUT);
@@ -215,14 +222,12 @@ impl PairingBroker {
 
     fn display(&self, address: String, kind: BluetoothPairingPromptKind) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let _ = self
-            .events
-            .send(InternalEvent::PromptOpened(BluetoothPairingPrompt {
-                id,
-                address,
-                device_name: String::new(),
-                kind,
-            }));
+        self.emit(InternalEvent::PromptOpened(BluetoothPairingPrompt {
+            id,
+            address,
+            device_name: String::new(),
+            kind,
+        }));
     }
 
     fn respond(&self, prompt_id: u64, response: BluetoothPairingResponse) -> Result<()> {
@@ -250,7 +255,7 @@ impl PairingBroker {
             let _ = pending
                 .response
                 .try_send(Some(BluetoothPairingResponse::Reject));
-            let _ = self.events.send(InternalEvent::PromptClosed(pending.id));
+            self.emit(InternalEvent::PromptClosed(pending.id));
         }
     }
 
@@ -262,7 +267,7 @@ impl PairingBroker {
                 .response
                 .try_send(Some(BluetoothPairingResponse::Reject));
         }
-        let _ = self.events.send(InternalEvent::PromptsCleared);
+        self.emit(InternalEvent::PromptsCleared);
     }
 }
 
@@ -395,7 +400,6 @@ struct ControllerState<'a> {
     commands: &'a Receiver<BluetoothCommand>,
     signal_events: Receiver<Option<Result<zbus::Message, zbus::Error>>>,
     internal_events: Receiver<InternalEvent>,
-    internal_sender: Sender<InternalEvent>,
     broker: Arc<PairingBroker>,
     nearby_seen: HashMap<String, Instant>,
     operations: BTreeMap<String, BluetoothDeviceOperation>,
@@ -410,11 +414,9 @@ struct ControllerState<'a> {
 pub fn spawn_bluetooth_source(
     state_sender: Sender<StateUpdate>,
     cancelled: Arc<AtomicBool>,
+    retry: Duration,
 ) -> (BluetoothControlClient, thread::JoinHandle<()>) {
     let (command_sender, command_receiver) = mpsc::channel();
-    let client = BluetoothControlClient {
-        sender: command_sender,
-    };
     let handle = thread::spawn(move || {
         while !cancelled.load(Ordering::Relaxed) {
             match run_bluetooth_controller(&state_sender, &command_receiver, &cancelled) {
@@ -429,11 +431,15 @@ pub fn spawn_bluetooth_source(
                     });
                 }
             }
-            if !cancelled.load(Ordering::Relaxed) {
-                thread::sleep(BLUETOOTH_RESTART_DELAY);
+            if !super::sleep_with_cancellation(retry, &cancelled) {
+                break;
             }
         }
     });
+    let client = BluetoothControlClient {
+        sender: command_sender,
+        worker: handle.thread().clone(),
+    };
     (client, handle)
 }
 
@@ -444,7 +450,7 @@ fn run_bluetooth_controller(
 ) -> Result<()> {
     let connection = Connection::system().context("failed to connect to system D-Bus for BlueZ")?;
     let (internal_sender, internal_events) = mpsc::channel();
-    let broker = Arc::new(PairingBroker::new(internal_sender.clone()));
+    let broker = Arc::new(PairingBroker::new(internal_sender));
     connection
         .object_server()
         .at(
@@ -473,7 +479,6 @@ fn run_bluetooth_controller(
         commands,
         signal_events,
         internal_events,
-        internal_sender,
         broker,
         nearby_seen: HashMap::new(),
         operations: BTreeMap::new(),
@@ -487,30 +492,50 @@ fn run_bluetooth_controller(
     controller.publish_snapshot()?;
 
     while !cancelled.load(Ordering::Relaxed) {
+        // Recheck all queues after handling any event. A blocking D-Bus call
+        // inside a handler can itself park the thread and consume a wakeup.
+        let mut handled = false;
         while let Ok(command) = controller.commands.try_recv() {
             controller.handle_command(command);
+            handled = true;
         }
         while let Ok(event) = controller.internal_events.try_recv() {
             controller.handle_internal_event(event);
+            handled = true;
         }
-        match controller.signal_events.recv_timeout(CONTROLLER_POLL) {
-            Ok(Some(Ok(message))) => {
-                controller.note_signal(&message);
-                controller.publish_snapshot()?;
-            }
-            Ok(Some(Err(error))) => return Err(error).context("failed to receive BlueZ signal"),
-            Ok(None) | Err(RecvTimeoutError::Disconnected) => {
-                return Err(anyhow!("BlueZ signal stream closed unexpectedly"));
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                let before = controller.nearby_seen.len();
-                controller
-                    .nearby_seen
-                    .retain(|_, seen| seen.elapsed() <= NEARBY_TTL);
-                if controller.nearby_seen.len() != before {
-                    controller.publish_snapshot()?;
+
+        // A scan can report several properties of the same device at once.
+        // Consume a bounded batch before taking one managed-object snapshot.
+        let mut changed = false;
+        for _ in 0..64 {
+            match controller.signal_events.try_recv() {
+                Ok(Some(Ok(message))) => {
+                    controller.note_signal(&message);
+                    changed = true;
                 }
+                Ok(Some(Err(error))) => {
+                    return Err(error).context("failed to receive BlueZ signal");
+                }
+                Ok(None) | Err(TryRecvError::Disconnected) => {
+                    bail!("BlueZ signal stream closed unexpectedly");
+                }
+                Err(TryRecvError::Empty) => break,
             }
+        }
+        let count = controller.nearby_seen.len();
+        let deadline = expire_nearby(&mut controller.nearby_seen, Instant::now());
+        if changed || count != controller.nearby_seen.len() {
+            controller.publish_snapshot()?;
+            continue;
+        }
+        if handled || cancelled.load(Ordering::Relaxed) {
+            continue;
+        }
+        // Every producer publishes before unparking this thread. With no
+        // nearby expiry, only new work or runtime shutdown needs to wake it.
+        match deadline {
+            Some(at) => thread::park_timeout(at.saturating_duration_since(Instant::now())),
+            None => thread::park(),
         }
     }
 
@@ -519,6 +544,11 @@ fn run_bluetooth_controller(
     }
     controller.broker.cancel_current();
     Ok(())
+}
+
+fn expire_nearby(nearby: &mut HashMap<String, Instant>, now: Instant) -> Option<Instant> {
+    nearby.retain(|_, seen| *seen + NEARBY_TTL > now);
+    nearby.values().min().map(|seen| *seen + NEARBY_TTL)
 }
 
 impl ControllerState<'_> {
@@ -622,12 +652,12 @@ impl ControllerState<'_> {
         }
         let connection = self.connection.clone();
         let adapter_path = self.adapter_path.clone();
-        let events = self.internal_sender.clone();
+        let broker = self.broker.clone();
         thread::spawn(move || {
             let result =
                 run_device_operation(&connection, adapter_path.as_deref(), &path, operation)
                     .map_err(|error| error.to_string());
-            let _ = events.send(InternalEvent::OperationFinished { address, result });
+            broker.emit(InternalEvent::OperationFinished { address, result });
         });
     }
 
@@ -1025,6 +1055,63 @@ mod tests {
         DeviceRecord, InternalEvent, PairingBroker, ParsedBluetoothState, address_from_path,
         build_bluetooth_state, device_address_from_path, device_icon, short_address,
     };
+
+    #[test]
+    fn nearby_expiry_sleeps_until_first_deadline_and_then_goes_idle() {
+        let now = Instant::now();
+        let later = now + std::time::Duration::from_secs(5);
+        let mut nearby = HashMap::from([("one".into(), now), ("two".into(), later)]);
+        assert_eq!(
+            super::expire_nearby(&mut nearby, later),
+            Some(now + super::NEARBY_TTL)
+        );
+        assert_eq!(
+            super::expire_nearby(&mut nearby, now + super::NEARBY_TTL),
+            Some(later + super::NEARBY_TTL)
+        );
+        assert!(!nearby.contains_key("one"));
+        assert_eq!(
+            super::expire_nearby(&mut nearby, later + super::NEARBY_TTL),
+            None
+        );
+        assert!(nearby.is_empty());
+    }
+
+    #[test]
+    fn commands_and_pairing_prompts_wake_an_idle_controller() {
+        use std::{thread, time::Duration};
+        let (commands, receiver) = mpsc::channel();
+        let (ready, broker) = mpsc::channel();
+        let (ack, replies) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let (events, internal) = mpsc::channel();
+            ready.send(PairingBroker::new(events)).unwrap();
+            thread::park_timeout(Duration::from_secs(5));
+            assert_eq!(
+                receiver.try_recv().unwrap(),
+                super::BluetoothCommand::SetDiscovery(true)
+            );
+            ack.send(()).unwrap();
+            thread::park_timeout(Duration::from_secs(5));
+            assert!(matches!(
+                internal.try_recv(),
+                Ok(InternalEvent::PromptOpened(_))
+            ));
+            ack.send(()).unwrap();
+        });
+        let client = super::BluetoothControlClient {
+            sender: commands,
+            worker: worker.thread().clone(),
+        };
+        let broker = broker.recv_timeout(Duration::from_secs(2)).unwrap();
+        client
+            .send(super::BluetoothCommand::SetDiscovery(true))
+            .unwrap();
+        replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        broker.display("AA".into(), BluetoothPairingPromptKind::Authorize);
+        replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+    }
 
     #[test]
     fn device_paths_round_trip_to_addresses() {

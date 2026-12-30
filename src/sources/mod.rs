@@ -35,7 +35,6 @@ pub use network::spawn_network_source;
 pub use power::{battery_severity, spawn_power_source};
 pub use resources::{read_proc_sample, spawn_resource_source};
 
-const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const RETRY_DELAYS: [Duration; 5] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
@@ -56,6 +55,13 @@ impl RetryState {
             self.index += 1;
         }
         delay
+    }
+
+    fn delay_from(&mut self, initial: Duration) -> Duration {
+        let multiplier = self.failure_delay().as_secs() as u32;
+        initial
+            .saturating_mul(multiplier)
+            .min(initial.max(RETRY_DELAYS[4]))
     }
 
     fn reset(&mut self) {
@@ -96,14 +102,17 @@ where
 {
     let (sender, receiver) = mpsc::channel();
 
+    let worker = thread::current();
     thread::spawn(move || {
         for item in iterator {
             if sender.send(Some(item)).is_err() {
                 return;
             }
+            worker.unpark();
         }
 
         let _ = sender.send(None);
+        worker.unpark();
     });
 
     receiver
@@ -115,6 +124,18 @@ impl SourceSupervisor {
     pub fn spawn<F>(
         cancelled: Arc<AtomicBool>,
         success_interval: Duration,
+        worker: F,
+    ) -> thread::JoinHandle<()>
+    where
+        F: FnMut() -> Result<bool> + Send + 'static,
+    {
+        Self::spawn_with_retry(cancelled, success_interval, Duration::from_secs(1), worker)
+    }
+
+    pub(crate) fn spawn_with_retry<F>(
+        cancelled: Arc<AtomicBool>,
+        success_interval: Duration,
+        retry: Duration,
         mut worker: F,
     ) -> thread::JoinHandle<()>
     where
@@ -138,7 +159,7 @@ impl SourceSupervisor {
                         }
                     }
                     Err(_) => {
-                        let delay = retry_state.failure_delay();
+                        let delay = retry_state.delay_from(retry);
                         if !sleep_with_cancellation(delay, &cancelled) {
                             break;
                         }
@@ -175,19 +196,17 @@ pub fn spawn_clock_source(
 }
 
 pub(crate) fn sleep_with_cancellation(duration: Duration, cancelled: &Arc<AtomicBool>) -> bool {
-    let mut elapsed = Duration::ZERO;
-    while elapsed < duration {
-        if cancelled.load(Ordering::Relaxed) {
-            return false;
+    // RuntimeHandles unparks each worker after setting the cancellation flag.
+    // Recheck the deadline after unrelated or spurious wakeups.
+    let start = std::time::Instant::now();
+    while !cancelled.load(Ordering::Relaxed) {
+        let remaining = duration.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return true;
         }
-
-        let remaining = duration.saturating_sub(elapsed);
-        let step = remaining.min(CANCEL_POLL_INTERVAL);
-        thread::sleep(step);
-        elapsed += step;
+        thread::park_timeout(remaining);
     }
-
-    !cancelled.load(Ordering::Relaxed)
+    false
 }
 
 fn sleep_until_next_minute_boundary(cancelled: &Arc<AtomicBool>) -> bool {
@@ -275,6 +294,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("clock update before the next minute boundary");
         cancelled.store(true, Ordering::Relaxed);
+        handle.thread().unpark();
         handle.join().expect("join clock source");
 
         let StateUpdate::System(SystemUpdate::Clock(clock)) = update else {
@@ -299,6 +319,22 @@ mod tests {
                 RETRY_DELAYS[4],
                 RETRY_DELAYS[4],
             ]
+        );
+    }
+
+    #[test]
+    fn configured_delay_applies_immediately_and_resets() {
+        let mut retry = RetryState::default();
+        for expected in [8, 16, 30, 30] {
+            assert_eq!(
+                retry.delay_from(Duration::from_secs(8)),
+                Duration::from_secs(expected)
+            );
+        }
+        retry.reset();
+        assert_eq!(
+            retry.delay_from(Duration::from_secs(45)),
+            Duration::from_secs(45)
         );
     }
 

@@ -77,6 +77,9 @@ impl StateStore {
         let mut dirty = false;
 
         for (source, seen_at) in self.observed_at.clone() {
+            if source == SourceId::Timers && self.snapshot.system.timers.is_empty() {
+                continue;
+            }
             let Some(freshness_seconds) = freshness_seconds(&self.freshness, source) else {
                 continue;
             };
@@ -689,7 +692,10 @@ mod tests {
 
     #[test]
     fn expire_marks_calendar_stale_and_hides_the_event() {
-        let mut store = StateStore::new(FreshnessConfig::default());
+        let mut store = StateStore::new(FreshnessConfig {
+            calendar_seconds: 60,
+            ..Default::default()
+        });
 
         assert!(store.apply(
             StateUpdate::System(SystemUpdate::Calendar(Some(CalendarEvent {

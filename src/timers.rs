@@ -1,11 +1,68 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, mpsc::Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::{ControlRequest, TimerState};
+use crate::{ContextAction, ControlRequest, StateUpdate, SystemUpdate, TimerState};
+
+/// Both UI actions and IPC use the same in-process authority. Publish while
+/// holding the lock so a concurrent tick cannot supersede a newer command.
+#[derive(Clone)]
+pub struct TimerController {
+    store: Arc<Mutex<TimerStore>>,
+    worker: Arc<OnceLock<std::thread::Thread>>,
+    updates: Sender<StateUpdate>,
+}
+
+impl TimerController {
+    pub fn new(store: TimerStore, updates: Sender<StateUpdate>) -> Self {
+        Self {
+            store: Arc::new(Mutex::new(store)),
+            updates,
+            worker: Arc::default(),
+        }
+    }
+
+    pub fn apply(&self, request: &ControlRequest) -> Result<Vec<TimerState>> {
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| anyhow!("timer store lock poisoned"))?;
+        let was_empty = store.records.is_empty();
+        let timers = store.apply(request, crate::current_epoch())?;
+        if was_empty
+            && !timers.is_empty()
+            && let Some(worker) = self.worker.get()
+        {
+            worker.unpark();
+        }
+        self.publish(&timers)?;
+        Ok(timers)
+    }
+
+    pub(crate) fn tick(&self) -> Result<bool> {
+        self.worker.get_or_init(std::thread::current);
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| anyhow!("timer store lock poisoned"))?;
+        // A cancellation already published the empty list. A live or paused
+        // timer still needs a heartbeat for source freshness.
+        if !store.records.is_empty() {
+            self.publish(&store.snapshot(crate::current_epoch())?)?;
+        }
+        Ok(!store.records.is_empty())
+    }
+
+    fn publish(&self, timers: &[TimerState]) -> Result<()> {
+        self.updates
+            .send(StateUpdate::System(SystemUpdate::Timers(timers.to_vec())))
+            .map_err(|_| anyhow!("bar state receiver closed"))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimerRecord {
@@ -98,7 +155,10 @@ impl TimerStore {
                 });
                 self.persist()?;
             }
-            ControlRequest::TimerPause { id } => {
+            ControlRequest::TimerPause { id }
+            | ControlRequest::ContextExecute {
+                action: ContextAction::PauseTimer { id },
+            } => {
                 let record = self
                     .find_timer_mut(id)
                     .ok_or_else(|| anyhow!("unknown timer id: {id}"))?;
@@ -108,9 +168,14 @@ impl TimerStore {
                     record.remaining_seconds = remaining_seconds(target_epoch, now_epoch);
                     record.target_epoch = None;
                     self.persist()?;
+                } else if matches!(request, ControlRequest::ContextExecute { .. }) {
+                    bail!("timer is no longer running");
                 }
             }
-            ControlRequest::TimerResume { id } => {
+            ControlRequest::TimerResume { id }
+            | ControlRequest::ContextExecute {
+                action: ContextAction::ResumeTimer { id },
+            } => {
                 let record = self
                     .find_timer_mut(id)
                     .ok_or_else(|| anyhow!("unknown timer id: {id}"))?;
@@ -123,9 +188,14 @@ impl TimerStore {
                             .unwrap_or(i64::MAX),
                     );
                     self.persist()?;
+                } else if matches!(request, ControlRequest::ContextExecute { .. }) {
+                    bail!("timer is no longer paused");
                 }
             }
-            ControlRequest::TimerCancel { id } => {
+            ControlRequest::TimerCancel { id }
+            | ControlRequest::ContextExecute {
+                action: ContextAction::CancelTimer { id },
+            } => {
                 let original_len = self.records.len();
                 self.records.retain(|record| record.id != *id);
                 if self.records.len() == original_len {
@@ -274,6 +344,42 @@ mod tests {
     use super::TimerStore;
 
     static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    #[test]
+    fn context_actions_validate_against_the_current_store_before_ui_delivery() {
+        use crate::ContextAction;
+        let home = TempDir::new("context-timer");
+        let store = TimerStore {
+            state_path: home.path().join("timers.json"),
+            records: Vec::new(),
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let timers = super::TimerController::new(store, sender);
+        let id = timers
+            .apply(&ControlRequest::TimerStart {
+                label: "Tea".into(),
+                duration_seconds: 60,
+            })
+            .unwrap()[0]
+            .id
+            .clone();
+        let pause = ControlRequest::ContextExecute {
+            action: ContextAction::PauseTimer { id: id.clone() },
+        };
+        assert!(timers.apply(&pause).unwrap()[0].target_epoch.is_none());
+        assert!(timers.apply(&pause).is_err());
+        let resume = ControlRequest::ContextExecute {
+            action: ContextAction::ResumeTimer { id: id.clone() },
+        };
+        assert!(timers.apply(&resume).unwrap()[0].target_epoch.is_some());
+        assert!(timers.apply(&resume).is_err());
+        let cancel = ControlRequest::ContextExecute {
+            action: ContextAction::CancelTimer { id },
+        };
+        assert!(timers.apply(&cancel).unwrap().is_empty());
+        assert!(timers.apply(&cancel).is_err());
+        assert_eq!(receiver.try_iter().count(), 4);
+    }
 
     #[test]
     fn timer_lifecycle_survives_restart_and_pause_resume_math() {

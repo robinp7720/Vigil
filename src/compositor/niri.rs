@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::io::Cursor;
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicBool;
 
@@ -10,17 +11,16 @@ use serde_json::Value;
 use crate::{KeyboardLayoutOption, KeyboardLayoutState, StateUpdate};
 
 use super::{
-    BlockingEventReader, CommandEnv, CommandRunner, CompositorAction, CompositorAdapter, EventRead,
+    BlockingEventReader, CommandEnv, Commands, CompositorAction, CompositorAdapter, EventRead,
     EventReader, NormalizedState, PollingEventReader, RawWindow, StateTracker, reconnect_error,
 };
 
 pub struct NiriAdapter {
     tracker: StateTracker,
     events: Box<dyn EventReader>,
-    event_child: Option<Child>,
+    event_child: Option<EventChild>,
     pending: VecDeque<StateUpdate>,
-    command_runner: CommandRunner,
-    command_env: CommandEnv,
+    commands: Commands,
     keyboard_layouts: Vec<KeyboardLayoutOption>,
 }
 
@@ -30,19 +30,18 @@ struct NiriSources {
     windows_json: String,
     keyboard_layouts_json: String,
     events: Box<dyn EventReader>,
-    event_child: Option<Child>,
-    command_env: CommandEnv,
-    command_runner: CommandRunner,
+    event_child: Option<EventChild>,
+    commands: Commands,
 }
 
 impl NiriAdapter {
     pub fn from_env(socket: &str) -> Result<Self> {
-        let command_env = vec![("NIRI_SOCKET".to_string(), socket.to_string())];
-        let outputs = read_niri_json(&["msg", "--json", "outputs"], &command_env)?;
-        let workspaces = read_niri_json(&["msg", "--json", "workspaces"], &command_env)?;
-        let windows = read_niri_json(&["msg", "--json", "windows"], &command_env)?;
-        let keyboard_layouts =
-            read_niri_json(&["msg", "--json", "keyboard-layouts"], &command_env)?;
+        let commands = Commands::niri(socket);
+        let command_env = &commands.env;
+        let outputs = read_niri_json(&["msg", "--json", "outputs"], command_env)?;
+        let workspaces = read_niri_json(&["msg", "--json", "workspaces"], command_env)?;
+        let windows = read_niri_json(&["msg", "--json", "windows"], command_env)?;
+        let keyboard_layouts = read_niri_json(&["msg", "--json", "keyboard-layouts"], command_env)?;
         let mut child = Command::new("niri")
             .args(["msg", "--json", "event-stream"])
             .envs(
@@ -64,9 +63,8 @@ impl NiriAdapter {
             windows_json: windows,
             keyboard_layouts_json: keyboard_layouts,
             events: Box::new(PollingEventReader::new(stdout)),
-            event_child: Some(child),
-            command_env,
-            command_runner: Box::new(default_command_runner),
+            event_child: Some(EventChild(child)),
+            commands,
         })
     }
 
@@ -90,8 +88,10 @@ impl NiriAdapter {
                 events.as_bytes().to_vec(),
             )))),
             event_child: None,
-            command_env: Vec::new(),
-            command_runner: Box::new(command_runner),
+            commands: Commands {
+                env: Vec::new(),
+                run: Box::new(command_runner),
+            },
         })
         .expect("build Niri fixture adapter")
     }
@@ -111,16 +111,21 @@ impl NiriAdapter {
             events: sources.events,
             event_child: sources.event_child,
             pending: VecDeque::new(),
-            command_runner: sources.command_runner,
-            command_env: sources.command_env,
+            commands: sources.commands,
             keyboard_layouts,
         })
     }
 }
 
-fn kill_child(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+// Reap the stream on disconnect, malformed data and failed snapshots as well
+// as normal cancellation. A reconnect must never leave a second listener.
+struct EventChild(Child);
+
+impl Drop for EventChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 impl CompositorAdapter for NiriAdapter {
@@ -138,31 +143,49 @@ impl CompositorAdapter for NiriAdapter {
     }
 
     fn execute(&mut self, action: CompositorAction) -> Result<()> {
+        self.commands.execute_niri(action)
+    }
+}
+
+impl Commands {
+    // The CLI interprets numeric arguments as positions. Niri's IPC accepts
+    // stable IDs directly, including after a move to a different output.
+    fn focus_niri_workspace(&self, workspace: &str) -> Result<()> {
+        let id = workspace
+            .parse::<u64>()
+            .context("invalid Niri workspace ID")?;
+        let socket = self
+            .env
+            .iter()
+            .find(|(key, _)| key == "NIRI_SOCKET")
+            .context("missing NIRI_SOCKET")?;
+        let mut stream = UnixStream::connect(&socket.1).context("connect to Niri IPC")?;
+        stream.set_read_timeout(Some(crate::process::COMMAND_TIMEOUT))?;
+        stream.set_write_timeout(Some(crate::process::COMMAND_TIMEOUT))?;
+        let request = serde_json::json!({"Action":{"FocusWorkspace":{
+            "reference":{"Id":id}, "skip_animation":false
+        }}});
+        writeln!(stream, "{request}")?;
+        let mut line = String::new();
+        BufReader::new(stream)
+            .take(16 * 1024)
+            .read_line(&mut line)?;
+        let reply: std::result::Result<String, String> =
+            serde_json::from_str(&line).context("parse Niri focus-workspace response")?;
+        match reply {
+            Ok(status) if status == "Handled" => Ok(()),
+            Ok(status) => bail!("unexpected Niri focus-workspace reply: {status}"),
+            Err(message) => bail!("Niri focus-workspace failed: {message}"),
+        }
+    }
+
+    pub(super) fn execute_niri(&mut self, action: CompositorAction) -> Result<()> {
         match action {
-            CompositorAction::SwitchWorkspace { output, workspace } => {
-                (self.command_runner)(
-                    "niri",
-                    &[
-                        "msg".to_string(),
-                        "action".to_string(),
-                        "focus-monitor".to_string(),
-                        output,
-                    ],
-                    &self.command_env,
-                )?;
-                (self.command_runner)(
-                    "niri",
-                    &[
-                        "msg".to_string(),
-                        "action".to_string(),
-                        "focus-workspace".to_string(),
-                        workspace,
-                    ],
-                    &self.command_env,
-                )?;
+            CompositorAction::SwitchWorkspace { workspace, .. } => {
+                self.focus_niri_workspace(&workspace)?;
             }
             CompositorAction::CycleWorkspace { output, direction } => {
-                (self.command_runner)(
+                (self.run)(
                     "niri",
                     &[
                         "msg".to_string(),
@@ -170,20 +193,20 @@ impl CompositorAdapter for NiriAdapter {
                         "focus-monitor".to_string(),
                         output,
                     ],
-                    &self.command_env,
+                    &self.env,
                 )?;
                 let action = match direction {
                     crate::Direction::Previous => "focus-workspace-up",
                     crate::Direction::Next => "focus-workspace-down",
                 };
-                (self.command_runner)(
+                (self.run)(
                     "niri",
                     &["msg".to_string(), "action".to_string(), action.to_string()],
-                    &self.command_env,
+                    &self.env,
                 )?;
             }
             CompositorAction::FocusWindow { window_id, .. } => {
-                (self.command_runner)(
+                (self.run)(
                     "niri",
                     &[
                         "msg".to_string(),
@@ -192,11 +215,11 @@ impl CompositorAdapter for NiriAdapter {
                         "--id".to_string(),
                         window_id,
                     ],
-                    &self.command_env,
+                    &self.env,
                 )?;
             }
             CompositorAction::CycleKeyboardLayout => {
-                (self.command_runner)(
+                (self.run)(
                     "niri",
                     &[
                         "msg".to_string(),
@@ -204,11 +227,11 @@ impl CompositorAdapter for NiriAdapter {
                         "switch-layout".to_string(),
                         "next".to_string(),
                     ],
-                    &self.command_env,
+                    &self.env,
                 )?;
             }
             CompositorAction::SelectKeyboardLayout { index } => {
-                (self.command_runner)(
+                (self.run)(
                     "niri",
                     &[
                         "msg".to_string(),
@@ -216,7 +239,7 @@ impl CompositorAdapter for NiriAdapter {
                         "switch-layout".to_string(),
                         index.to_string(),
                     ],
-                    &self.command_env,
+                    &self.env,
                 )?;
             }
         }
@@ -238,9 +261,7 @@ impl NiriAdapter {
                 .read_line(&mut line, cancelled)
                 .map_err(reconnect_error)?;
             if matches!(read, EventRead::Cancelled) {
-                if let Some(child) = self.event_child.as_mut() {
-                    kill_child(child);
-                }
+                self.event_child.take();
                 return Ok(None);
             }
             let EventRead::Line(read) = read else {
@@ -335,31 +356,7 @@ fn apply_snapshot(
         }
     }
 
-    for workspace in workspaces {
-        let Some(output_name) = workspace.output else {
-            continue;
-        };
-        state.ensure_output(&output_name);
-        let workspace_id = workspace.id.to_string();
-        state.workspaces.insert(
-            workspace_id.clone(),
-            super::RawWorkspace {
-                id: workspace_id.clone(),
-                label: workspace.name.unwrap_or_else(|| workspace.idx.to_string()),
-                output: output_name.clone(),
-                active: workspace.is_active,
-                urgent_hint: workspace.is_urgent,
-            },
-        );
-        if workspace.is_focused {
-            state.focused_output = Some(output_name.clone());
-        }
-        if workspace.is_active
-            && let Some(output) = state.outputs.get_mut(&output_name)
-        {
-            output.last_window_id = workspace.active_window_id.map(|id| id.to_string());
-        }
-    }
+    apply_workspaces(state, workspaces);
 
     for window in windows {
         state.windows.insert(
@@ -389,6 +386,35 @@ fn apply_snapshot(
     state.keyboard_layout = keyboard_state;
 
     Ok(options)
+}
+
+fn apply_workspaces(state: &mut NormalizedState, workspaces: Vec<NiriWorkspace>) {
+    for workspace in workspaces {
+        let Some(output_name) = workspace.output else {
+            continue;
+        };
+        state.ensure_output(&output_name);
+        let workspace_id = workspace.id.to_string();
+        state.workspaces.insert(
+            workspace_id.clone(),
+            super::RawWorkspace {
+                id: workspace_id,
+                position: i64::from(workspace.idx),
+                label: workspace.name.unwrap_or_else(|| workspace.idx.to_string()),
+                output: output_name.clone(),
+                active: workspace.is_active,
+                urgent_hint: workspace.is_urgent,
+            },
+        );
+        if workspace.is_focused {
+            state.focused_output = Some(output_name.clone());
+        }
+        if workspace.is_active
+            && let Some(output) = state.outputs.get_mut(&output_name)
+        {
+            output.last_window_id = workspace.active_window_id.map(|id| id.to_string());
+        }
+    }
 }
 
 fn niri_keyboard_layout_state(layouts: &NiriKeyboardLayouts) -> KeyboardLayoutState {
@@ -484,32 +510,12 @@ fn apply_event(
         )
         .map_err(reconnect_error)?;
 
-        let mut seen_ids = std::collections::BTreeSet::new();
-        for workspace in workspaces {
-            let Some(output_name) = workspace.output else {
-                continue;
-            };
-            tracker.state.ensure_output(&output_name);
-            let workspace_id = workspace.id.to_string();
-            seen_ids.insert(workspace_id.clone());
-            tracker.state.workspaces.insert(
-                workspace_id.clone(),
-                super::RawWorkspace {
-                    id: workspace_id,
-                    label: workspace.name.unwrap_or_else(|| workspace.idx.to_string()),
-                    output: output_name.clone(),
-                    active: workspace.is_active,
-                    urgent_hint: workspace.is_urgent,
-                },
-            );
-            if workspace.is_focused {
-                tracker.state.focused_output = Some(output_name);
-            }
-        }
-        tracker
-            .state
-            .workspaces
-            .retain(|id, _| seen_ids.contains(id));
+        // A complete workspace snapshot also identifies attached outputs.
+        // Niri keeps a trailing empty workspace on every active output.
+        tracker.state.outputs.clear();
+        tracker.state.workspaces.clear();
+        tracker.state.focused_output = None;
+        apply_workspaces(&mut tracker.state, workspaces);
         tracker.push_diffs(pending);
         return Ok(());
     }
@@ -678,25 +684,4 @@ fn read_niri_json(args: &[&str], env: &CommandEnv) -> Result<String> {
         );
     }
     String::from_utf8(output.stdout).context("niri JSON output was not UTF-8")
-}
-
-fn default_command_runner(program: &str, args: &[String], env: &CommandEnv) -> Result<()> {
-    let status = crate::process::output(
-        Command::new(program).args(args).envs(
-            env.iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())),
-        ),
-        crate::process::COMMAND_TIMEOUT,
-        None,
-    )
-    .with_context(|| {
-        format!(
-            "failed to execute compositor command: {program} {}",
-            args.join(" ")
-        )
-    })?;
-    if !status.status.success() {
-        bail!("compositor command failed: {program} {}", args.join(" "));
-    }
-    Ok(())
 }

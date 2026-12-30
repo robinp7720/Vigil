@@ -510,8 +510,9 @@ fn network_signal_stream(connection: &Connection) -> Result<MessageIterator> {
 pub fn spawn_network_source(
     sender: Sender<StateUpdate>,
     cancelled: Arc<AtomicBool>,
+    retry: Duration,
 ) -> thread::JoinHandle<()> {
-    SourceSupervisor::spawn(cancelled.clone(), NETWORK_RESTART_DELAY, move || {
+    SourceSupervisor::spawn_with_retry(cancelled.clone(), NETWORK_RESTART_DELAY, retry, move || {
         match run_network_worker(&sender, &cancelled) {
             Ok(healthy) => Ok(healthy),
             Err(error) => {
@@ -543,7 +544,7 @@ fn run_network_worker(sender: &Sender<StateUpdate>, cancelled: &Arc<AtomicBool>)
         if cancelled.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        match signal_events.recv_timeout(Duration::from_millis(100)) {
+        match signal_events.recv_timeout(next_sample.saturating_duration_since(Instant::now())) {
             Ok(Some(message)) => {
                 message.context("failed to receive NetworkManager signal")?;
                 state = read_network_state(&connection)?;

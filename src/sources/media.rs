@@ -16,7 +16,10 @@ use crate::{MediaState, PlaybackStatus, SourceHealth, SourceId, StateUpdate, Sys
 const FIELD_SEPARATOR: char = '\u{1f}';
 const PLAYERCTL_EVENT_TIMEOUT: Duration = Duration::from_millis(250);
 const MEDIA_RESTART_DELAY: Duration = Duration::from_secs(1);
-const MEDIA_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const MEDIA_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const MEDIA_FALLBACK_INTERVAL: Duration = Duration::from_secs(2);
+const MEDIA_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
+const OWNER_SETTLE_DELAY: Duration = Duration::from_millis(75);
 const PREFERRED_PLAYER_FAMILIES: &[&str] = &[
     "spotify",
     "ncspot",
@@ -192,7 +195,7 @@ fn read_players(cancelled: &AtomicBool) -> Result<BTreeMap<String, MediaState>> 
         Command::new("playerctl")
             .args(["--all-players", "metadata", "--format"])
             .arg(playerctl_format()),
-        MEDIA_REFRESH_INTERVAL,
+        MEDIA_COMMAND_TIMEOUT,
         Some(cancelled),
     )
     .context("failed to execute playerctl metadata")?;
@@ -237,76 +240,148 @@ fn reconcile_players(
     preferred_player(players)
 }
 
-fn spawn_playerctl_bridge() -> Result<(Child, mpsc::Receiver<Result<String>>)> {
+enum MediaEvent {
+    Metadata(Result<String>),
+    PlayerctlExited,
+    OwnersChanged,
+    WatchDisconnected,
+}
+
+// playerctl --follow does not reliably report that a player disappeared
+// when another one remains. Listen for ownership changes before the first
+// snapshot so a player cannot vanish between discovery and subscription.
+struct OwnerWatch {
+    connection: zbus::blocking::Connection,
+    task: Option<thread::JoinHandle<()>>,
+}
+
+impl OwnerWatch {
+    fn start(sender: Sender<MediaEvent>) -> Result<Self> {
+        let connection = zbus::blocking::connection::Builder::session()?
+            .method_timeout(MEDIA_COMMAND_TIMEOUT)
+            .build()?;
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender("org.freedesktop.DBus")?
+            .interface("org.freedesktop.DBus")?
+            .member("NameOwnerChanged")?
+            .arg0ns("org.mpris.MediaPlayer2")?
+            .build();
+        let signals = zbus::blocking::MessageIterator::for_match_rule(rule, &connection, Some(32))?;
+        let task = thread::spawn(move || {
+            for message in signals {
+                if message.is_err() {
+                    break;
+                }
+                if sender.send(MediaEvent::OwnersChanged).is_err() {
+                    return;
+                }
+            }
+            let _ = sender.send(MediaEvent::WatchDisconnected);
+        });
+        Ok(Self {
+            connection,
+            task: Some(task),
+        })
+    }
+}
+
+impl Drop for OwnerWatch {
+    fn drop(&mut self) {
+        // Unblock the iterator even if the session bus stays quiet forever.
+        let _ = self.connection.clone().close();
+        if let Some(task) = self.task.take() {
+            let _ = task.join();
+        }
+    }
+}
+
+fn spawn_playerctl_bridge(events: Sender<MediaEvent>) -> Result<Child> {
     let mut child = Command::new("playerctl")
         .args(["--follow", "--all-players", "metadata", "--format"])
         .arg(playerctl_format())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .context("failed to execute playerctl --follow metadata")?;
     let stdout = child
         .stdout
         .take()
         .context("playerctl --follow metadata did not provide stdout")?;
-    let (tx, rx) = mpsc::channel();
-
-    thread::spawn(move || pump_lines(stdout, tx));
-    Ok((child, rx))
+    thread::spawn(move || pump_lines(stdout, events));
+    Ok(child)
 }
 
-fn pump_lines(stdout: ChildStdout, sender: mpsc::Sender<Result<String>>) {
-    let reader = BufReader::new(stdout);
-    for line in reader.lines() {
-        match line {
-            Ok(line) => {
-                if sender.send(Ok(line)).is_err() {
-                    break;
-                }
-            }
-            Err(error) => {
-                let _ = sender.send(Err(error.into()));
-                break;
-            }
+fn pump_lines(stdout: ChildStdout, sender: Sender<MediaEvent>) {
+    for line in BufReader::new(stdout).lines() {
+        let done = line.is_err();
+        if sender
+            .send(MediaEvent::Metadata(line.map_err(Into::into)))
+            .is_err()
+            || done
+        {
+            return;
         }
+    }
+    let _ = sender.send(MediaEvent::PlayerctlExited);
+}
+
+fn refresh_interval(watching_owners: bool) -> Duration {
+    if watching_owners {
+        MEDIA_RECOVERY_INTERVAL
+    } else {
+        MEDIA_FALLBACK_INTERVAL
     }
 }
 
 fn run_media_worker(sender: &Sender<StateUpdate>, cancelled: &Arc<AtomicBool>) -> Result<bool> {
+    let (events, receiver) = mpsc::channel();
+    let mut watch = OwnerWatch::start(events.clone())
+        .map_err(|error| {
+            tracing::warn!(
+                "MPRIS owner notifications unavailable, using fallback scans: {error:#}"
+            );
+        })
+        .ok();
     let mut players = read_players(cancelled)?;
     publish_media_state(sender, cancelled, preferred_player(&players));
 
-    let (mut child, receiver) = spawn_playerctl_bridge()?;
+    let mut child = spawn_playerctl_bridge(events)?;
     let result = (|| {
-        let mut refreshed_at = Instant::now();
+        let mut next_scan = Instant::now() + refresh_interval(watch.is_some());
         loop {
             if cancelled.load(Ordering::Relaxed) {
                 return Ok(false);
             }
-
-            // Metadata follow does not identify vanished players, and may emit no
-            // line when one disappears while another remains. Reconcile even when
-            // the stream is busy so cached players cannot outlive their bus names.
-            if refreshed_at.elapsed() >= MEDIA_REFRESH_INTERVAL {
+            // A deadline independent of metadata events repairs lost signals
+            // even while another player is continuously sending updates.
+            if Instant::now() >= next_scan {
                 let selection = reconcile_players(&mut players, read_players(cancelled)?);
                 publish_media_state(sender, cancelled, selection);
-                refreshed_at = Instant::now();
+                next_scan = Instant::now() + refresh_interval(watch.is_some());
             }
 
-            match receiver.recv_timeout(PLAYERCTL_EVENT_TIMEOUT) {
-                Ok(Ok(line)) => {
-                    if line.trim().is_empty() {
-                        let selection = reconcile_players(&mut players, read_players(cancelled)?);
-                        publish_media_state(sender, cancelled, selection);
-                        refreshed_at = Instant::now();
-                        continue;
-                    }
+            let wait = next_scan
+                .saturating_duration_since(Instant::now())
+                .min(PLAYERCTL_EVENT_TIMEOUT);
+            match receiver.recv_timeout(wait) {
+                Ok(MediaEvent::Metadata(Ok(line))) if !line.trim().is_empty() => {
                     let event = parse_playerctl_event(&line)?;
                     let selection = apply_player_event(&mut players, event);
                     publish_media_state(sender, cancelled, selection);
                 }
-                Ok(Err(error)) => {
-                    return Err(error);
+                Ok(MediaEvent::OwnersChanged | MediaEvent::Metadata(Ok(_))) => {
+                    // A client can own several names. Coalesce its burst with
+                    // the blank line that playerctl emits for the last owner.
+                    next_scan = next_scan.min(Instant::now() + OWNER_SETTLE_DELAY);
+                }
+                Ok(MediaEvent::WatchDisconnected) => {
+                    watch = None;
+                    next_scan = Instant::now();
+                }
+                Ok(MediaEvent::Metadata(Err(error))) => return Err(error),
+                Ok(MediaEvent::PlayerctlExited) | Err(RecvTimeoutError::Disconnected) => {
+                    return Ok(true);
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if let Some(status) = child
@@ -318,9 +393,6 @@ fn run_media_worker(sender: &Sender<StateUpdate>, cancelled: &Arc<AtomicBool>) -
                         }
                         return Err(anyhow!("playerctl --follow metadata exited with {status}"));
                     }
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Ok(true);
                 }
             }
         }
@@ -337,9 +409,13 @@ fn kill_child(child: &mut Child) {
 pub fn spawn_media_source(
     sender: Sender<StateUpdate>,
     cancelled: Arc<AtomicBool>,
+    retry: Duration,
 ) -> thread::JoinHandle<()> {
-    super::SourceSupervisor::spawn(cancelled.clone(), MEDIA_RESTART_DELAY, move || {
-        match run_media_worker(&sender, &cancelled) {
+    super::SourceSupervisor::spawn_with_retry(
+        cancelled.clone(),
+        MEDIA_RESTART_DELAY,
+        retry,
+        move || match run_media_worker(&sender, &cancelled) {
             Ok(healthy) => Ok(healthy),
             Err(error) => {
                 let _ = sender.send(StateUpdate::Health {
@@ -350,8 +426,8 @@ pub fn spawn_media_source(
                 });
                 Err(error)
             }
-        }
-    })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -639,6 +715,22 @@ mod tests {
     }
 
     #[test]
+    fn ownership_watch_slows_recovery_scans_and_keeps_fallback_coverage() {
+        assert_eq!(
+            super::refresh_interval(false),
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(
+            super::refresh_interval(true),
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(
+            super::MEDIA_COMMAND_TIMEOUT,
+            std::time::Duration::from_secs(2)
+        );
+    }
+
+    #[test]
     fn vanished_players_are_removed_without_stopped_events() {
         use std::process::Command;
         use std::sync::{
@@ -675,6 +767,12 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
+        // Unrelated D-Bus traffic must never cause a playerctl scan.
+        let (events, changes) = mpsc::channel();
+        let watch = super::OwnerWatch::start(events).unwrap();
+        connection.request_name("org.example.OtherService").unwrap();
+        assert!(changes.recv_timeout(Duration::from_millis(100)).is_err());
+
         let names = [
             "org.mpris.MediaPlayer2.kdeconnect",
             "org.mpris.MediaPlayer2.firefox.instance_1",
@@ -682,7 +780,12 @@ mod tests {
         ];
         for name in names {
             connection.request_name(name).unwrap();
+            assert!(matches!(
+                changes.recv_timeout(Duration::from_secs(1)).unwrap(),
+                super::MediaEvent::OwnersChanged
+            ));
         }
+        drop(watch);
         assert_eq!(
             super::read_players(&AtomicBool::new(false)).unwrap().len(),
             3
@@ -693,7 +796,9 @@ mod tests {
         let worker =
             std::thread::spawn(move || super::run_media_worker(&sender, &worker_cancelled));
         let expect_player = |expected: Option<&str>| {
-            let deadline = Instant::now() + Duration::from_secs(4);
+            // Faster than the old two-second scan, including when a
+            // secondary player stays connected but emits no metadata.
+            let deadline = Instant::now() + Duration::from_millis(1_500);
             loop {
                 let update = receiver
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -714,7 +819,9 @@ mod tests {
         expect_player(None);
         connection.request_name(names[0]).unwrap();
         expect_player(Some("kdeconnect"));
+        let shutdown = Instant::now();
         cancelled.store(true, Ordering::Relaxed);
         assert!(!worker.join().unwrap().unwrap());
+        assert!(shutdown.elapsed() < Duration::from_secs(1));
     }
 }

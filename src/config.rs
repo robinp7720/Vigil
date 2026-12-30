@@ -54,12 +54,50 @@ impl AppConfig {
     }
 
     pub fn from_toml(text: &str) -> Result<AppConfig> {
-        let config: AppConfig = toml::from_str(text)?;
+        let mut table = text.parse::<toml::Table>()?;
+        // Event-driven inputs explicitly report disconnects. Older examples
+        // advertised unused expiry knobs, so accept and identify them on load.
+        for (section, keys) in [
+            (
+                "freshness",
+                &[
+                    "compositor_seconds",
+                    "network_seconds",
+                    "bluetooth_seconds",
+                    "media_seconds",
+                    "activity_seconds",
+                ][..],
+            ),
+            ("retry_backoff", &["activity_seconds"][..]),
+        ] {
+            if let Some(options) = table.get_mut(section).and_then(toml::Value::as_table_mut) {
+                for &key in keys {
+                    if options.remove(key).is_some() {
+                        eprintln!(
+                            "Vigil: remove deprecated setting {section}.{key} (event-driven input)"
+                        );
+                    }
+                }
+            }
+        }
+        let config: AppConfig = table.try_into()?;
         config.validate()?;
         Ok(config)
     }
 
     fn validate(&self) -> Result<()> {
+        for module in &self.modules.reduced {
+            if !matches!(
+                module,
+                ModuleName::Workspaces
+                    | ModuleName::FocusedTitle
+                    | ModuleName::FocusedApp
+                    | ModuleName::CriticalWarning
+                    | ModuleName::Clock
+            ) {
+                return Err(ConfigError::Validation(format!("modules.reduced does not support {module:?}. Use workspaces, focused_app, focused_title, critical_warning or clock")).into());
+            }
+        }
         validate_percent(
             "thresholds.battery_low_percent",
             self.thresholds.battery_low_percent,
@@ -82,10 +120,6 @@ impl AppConfig {
         )?;
 
         validate_positive(
-            "freshness.compositor_seconds",
-            self.freshness.compositor_seconds,
-        )?;
-        validate_positive(
             "freshness.resources_seconds",
             self.freshness.resources_seconds,
         )?;
@@ -95,23 +129,13 @@ impl AppConfig {
         )?;
         validate_positive("freshness.storage_seconds", self.freshness.storage_seconds)?;
         validate_positive("freshness.power_seconds", self.freshness.power_seconds)?;
-        validate_positive("freshness.network_seconds", self.freshness.network_seconds)?;
         validate_positive(
             "freshness.brightness_seconds",
             self.freshness.brightness_seconds,
         )?;
         validate_positive(
-            "freshness.bluetooth_seconds",
-            self.freshness.bluetooth_seconds,
-        )?;
-        validate_positive("freshness.media_seconds", self.freshness.media_seconds)?;
-        validate_positive(
             "freshness.calendar_seconds",
             self.freshness.calendar_seconds,
-        )?;
-        validate_positive(
-            "freshness.activity_seconds",
-            self.freshness.activity_seconds,
         )?;
         validate_positive("freshness.timers_seconds", self.freshness.timers_seconds)?;
 
@@ -142,10 +166,6 @@ impl AppConfig {
         validate_positive(
             "retry_backoff.calendar_seconds",
             self.retry_backoff.calendar_seconds,
-        )?;
-        validate_positive(
-            "retry_backoff.activity_seconds",
-            self.retry_backoff.activity_seconds,
         )?;
         validate_positive(
             "routines.minimum_repetitions",
@@ -215,6 +235,9 @@ pub enum ReloadStatus {
 pub fn reload_runtime_config(current: &AppConfig, next: AppConfig) -> RuntimeConfigReload {
     let mut reasons = Vec::new();
 
+    if current.locale != next.locale {
+        reasons.push("locale changes require restart".to_string());
+    }
     if current.style != next.style {
         reasons.push("style geometry changes require restart".to_string());
     }
@@ -448,34 +471,24 @@ pub enum RoutineContextDetail {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FreshnessConfig {
-    pub compositor_seconds: u64,
     pub resources_seconds: u64,
     pub storage_seconds: u64,
     pub ai_usage_seconds: u64,
     pub power_seconds: u64,
-    pub network_seconds: u64,
     pub brightness_seconds: u64,
-    pub bluetooth_seconds: u64,
-    pub media_seconds: u64,
     pub calendar_seconds: u64,
-    pub activity_seconds: u64,
     pub timers_seconds: u64,
 }
 
 impl Default for FreshnessConfig {
     fn default() -> Self {
         Self {
-            compositor_seconds: 10,
             resources_seconds: 15,
             storage_seconds: 90,
             ai_usage_seconds: 45,
             power_seconds: 30,
-            network_seconds: 30,
             brightness_seconds: 10,
-            bluetooth_seconds: 30,
-            media_seconds: 15,
-            calendar_seconds: 60,
-            activity_seconds: 45,
+            calendar_seconds: 130,
             timers_seconds: 5,
         }
     }
@@ -491,7 +504,6 @@ pub struct RetryBackoffConfig {
     pub bluetooth_seconds: u64,
     pub media_seconds: u64,
     pub calendar_seconds: u64,
-    pub activity_seconds: u64,
 }
 
 impl Default for RetryBackoffConfig {
@@ -504,7 +516,6 @@ impl Default for RetryBackoffConfig {
             bluetooth_seconds: 8,
             media_seconds: 8,
             calendar_seconds: 30,
-            activity_seconds: 5,
         }
     }
 }
@@ -625,6 +636,33 @@ mod tests {
     }
 
     #[test]
+    fn retired_event_timeouts_are_accepted_but_not_exported() {
+        let config = AppConfig::from_toml(
+            "[freshness]\nnetwork_seconds = 10\n[retry_backoff]\nactivity_seconds = 5",
+        )
+        .unwrap();
+        assert_eq!(config, AppConfig::default());
+        assert!(
+            !toml::to_string(&config)
+                .unwrap()
+                .contains("activity_seconds")
+        );
+        assert!(AppConfig::from_toml("[freshness]\nnetwork_second = 10").is_err());
+        assert!(AppConfig::from_toml("[modules]\nreduced = ['network']").is_err());
+        assert!(matches!(
+            reload_runtime_config(
+                &config,
+                AppConfig {
+                    locale: Some("C".into()),
+                    ..config.clone()
+                }
+            )
+            .status,
+            ReloadStatus::RestartRequired { .. }
+        ));
+    }
+
+    #[test]
     fn locale_defaults_to_none_and_follows_the_system_locale() {
         let config = AppConfig::default();
         assert_eq!(config.locale, None);
@@ -665,7 +703,7 @@ mod tests {
         let current = AppConfig::default();
         let mut next = current.clone();
         next.thresholds.battery_low_percent = 12;
-        next.freshness.network_seconds = 5;
+        next.freshness.power_seconds = 5;
 
         let reloaded = reload_runtime_config(&current, next);
 

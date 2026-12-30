@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, Read};
 use std::os::fd::AsRawFd;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::{
     Direction, KeyboardLayoutState, OutputState, StateUpdate, SystemUpdate, WindowState,
@@ -50,28 +51,97 @@ pub enum CompositorAction {
     },
 }
 
-pub fn detect_compositor(env: &[(&str, &str)]) -> Result<Box<dyn CompositorAdapter>> {
-    let niri_socket = env
-        .iter()
-        .find_map(|(key, value)| (*key == "NIRI_SOCKET" && !value.is_empty()).then_some(*value));
-    if let Some(socket) = niri_socket {
-        return NiriAdapter::from_env(socket).map(|adapter| Box::new(adapter) as Box<_>);
-    }
+enum Session<'a> {
+    Niri(&'a str),
+    Hyprland(&'a str),
+}
 
-    let hyprland_signature = env.iter().find_map(|(key, value)| {
-        (*key == "HYPRLAND_INSTANCE_SIGNATURE" && !value.is_empty()).then_some(*value)
-    });
-    if let Some(signature) = hyprland_signature {
-        return HyprlandAdapter::from_env(signature).map(|adapter| Box::new(adapter) as Box<_>);
+fn session<'a>(env: &[(&str, &'a str)]) -> Result<Session<'a>> {
+    let get = |key| {
+        env.iter()
+            .find_map(|&(k, v)| (k == key && !v.is_empty()).then_some(v))
+    };
+    if let Some(socket) = get("NIRI_SOCKET") {
+        return Ok(Session::Niri(socket));
     }
-
+    if let Some(signature) = get("HYPRLAND_INSTANCE_SIGNATURE") {
+        return Ok(Session::Hyprland(signature));
+    }
     bail!(
         "unsupported session: expected NIRI_SOCKET or HYPRLAND_INSTANCE_SIGNATURE in the environment"
-    );
+    )
+}
+
+pub fn detect_compositor(env: &[(&str, &str)]) -> Result<Box<dyn CompositorAdapter>> {
+    match session(env)? {
+        Session::Niri(socket) => Ok(Box::new(NiriAdapter::from_env(socket)?)),
+        Session::Hyprland(signature) => Ok(Box::new(HyprlandAdapter::from_env(signature)?)),
+    }
+}
+
+pub(crate) type CompositorExecutor = Box<dyn FnMut(CompositorAction) -> Result<()> + Send>;
+
+// Only the compositor worker subscribes to events and reads the initial snapshot.
+// Commands can be prepared even when the compositor socket is not ready yet.
+pub(crate) fn compositor_executor(env: &[(&str, &str)]) -> Result<CompositorExecutor> {
+    match session(env)? {
+        Session::Niri(socket) => {
+            let mut commands = Commands::niri(socket);
+            Ok(Box::new(move |action| commands.execute_niri(action)))
+        }
+        Session::Hyprland(signature) => {
+            let mut commands = Commands::hyprland(signature);
+            Ok(Box::new(move |action| {
+                commands.execute_hyprland(action, None)
+            }))
+        }
+    }
 }
 
 pub(crate) type CommandEnv = Vec<(String, String)>;
-pub(crate) type CommandRunner = Box<dyn FnMut(&str, &[String], &CommandEnv) -> Result<()> + Send>;
+type CommandRunner = Box<dyn FnMut(&str, &[String], &CommandEnv) -> Result<()> + Send>;
+
+struct Commands {
+    env: CommandEnv,
+    run: CommandRunner,
+}
+
+impl Commands {
+    fn niri(socket: &str) -> Self {
+        Self {
+            env: vec![("NIRI_SOCKET".into(), socket.into())],
+            run: Box::new(default_command_runner),
+        }
+    }
+
+    fn hyprland(signature: &str) -> Self {
+        Self {
+            env: vec![("HYPRLAND_INSTANCE_SIGNATURE".into(), signature.into())],
+            run: Box::new(default_command_runner),
+        }
+    }
+}
+
+fn default_command_runner(program: &str, args: &[String], env: &CommandEnv) -> Result<()> {
+    let status = crate::process::output(
+        Command::new(program).args(args).envs(
+            env.iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        ),
+        crate::process::COMMAND_TIMEOUT,
+        None,
+    )
+    .with_context(|| {
+        format!(
+            "failed to execute compositor command: {program} {}",
+            args.join(" ")
+        )
+    })?;
+    if !status.status.success() {
+        bail!("compositor command failed: {program} {}", args.join(" "));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NormalizedState {
@@ -93,7 +163,15 @@ pub(crate) struct StateTracker {
 impl StateTracker {
     pub(crate) fn snapshot_updates(&mut self) -> Vec<StateUpdate> {
         let mut pending = VecDeque::new();
+        // This might replace a previous connection with monitors still
+        // cached by the UI. Empty outputs and absent focus are meaningful.
         self.push_diffs(&mut pending);
+        if self.outputs_cache.is_empty() {
+            pending.push_front(StateUpdate::Outputs(Vec::new()));
+        }
+        if self.focused_output_cache.is_none() {
+            pending.push_back(StateUpdate::FocusedOutput(None));
+        }
         pending.into_iter().collect()
     }
 
@@ -129,6 +207,7 @@ pub(crate) struct RawOutput {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RawWorkspace {
     pub id: String,
+    pub position: i64,
     pub label: String,
     pub output: String,
     pub active: bool,
@@ -163,6 +242,10 @@ impl NormalizedState {
                     .workspaces
                     .values()
                     .filter(|workspace| workspace.output == output.name)
+                    .collect::<Vec<_>>();
+                workspaces.sort_by_key(|workspace| workspace.position);
+                let workspaces = workspaces
+                    .into_iter()
                     .map(|workspace| WorkspaceState {
                         id: workspace.id.clone(),
                         label: workspace.label.clone(),
@@ -172,7 +255,6 @@ impl NormalizedState {
                         changed_at: 0,
                     })
                     .collect::<Vec<_>>();
-                workspaces.sort_by(workspace_sort_key);
 
                 let focused_window = output.last_window_id.as_ref().and_then(|window_id| {
                     self.windows.get(window_id).map(|window| WindowState {
@@ -252,16 +334,6 @@ impl NormalizedState {
                 .windows
                 .values()
                 .any(|window| window.workspace_id.as_deref() == Some(workspace_id) && window.urgent)
-    }
-}
-
-fn workspace_sort_key(workspace: &WorkspaceState, other: &WorkspaceState) -> std::cmp::Ordering {
-    match (
-        workspace.id.parse::<i64>().ok(),
-        other.id.parse::<i64>().ok(),
-    ) {
-        (Some(left), Some(right)) => left.cmp(&right),
-        _ => workspace.label.cmp(&other.label),
     }
 }
 
@@ -397,5 +469,50 @@ where
                 Err(error) => return Err(error),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn compositor_commands_need_no_listener_and_use_stable_niri_workspace_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("niri.sock");
+        // Neither the CLI nor an accessible compositor socket is required at startup.
+        let mut execute = compositor_executor(&[
+            ("NIRI_SOCKET", socket.to_str().unwrap()),
+            ("HYPRLAND_INSTANCE_SIGNATURE", "ignored"),
+        ])
+        .unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            for reply in [r#"{"Ok":"Handled"}"#, r#"{"Err":"workspace closed"}"#] {
+                let (mut client, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&client).read_line(&mut line).unwrap();
+                let payload: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(
+                    payload["Action"]["FocusWorkspace"]["reference"],
+                    serde_json::json!({"Id": 312})
+                );
+                writeln!(client, "{reply}").unwrap();
+            }
+        });
+        let action = CompositorAction::SwitchWorkspace {
+            output: "DP-1".into(),
+            workspace: "312".into(),
+        };
+        execute(action.clone()).unwrap();
+        assert!(
+            execute(action)
+                .unwrap_err()
+                .to_string()
+                .contains("workspace closed")
+        );
+        server.join().unwrap();
     }
 }
