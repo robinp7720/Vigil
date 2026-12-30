@@ -117,6 +117,16 @@ pub fn toast_origin(
 /// may paint only once, so its first buffer must already carry the clickable region.
 pub fn track_input(window: &gtk::ApplicationWindow, shapes: impl Fn() -> Vec<MorphRect> + 'static) {
     let shapes = std::rc::Rc::new(shapes);
+    // A monitor or scale transition can realize a stage several times.
+    let handlers = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let detach = handlers.clone();
+    window.connect_unrealize(move |_| {
+        if let Some((clock, before, layout)) = detach.borrow_mut().take() {
+            let clock: gtk::gdk::FrameClock = clock;
+            clock.disconnect(before);
+            clock.disconnect(layout);
+        }
+    });
     window.connect_realize(move |window| {
         // Start empty so the first commit never grabs pointer focus from the bar below.
         if let Some(surface) = window.surface() {
@@ -128,9 +138,10 @@ pub fn track_input(window: &gtk::ApplicationWindow, shapes: impl Fn() -> Vec<Mor
         let window = window.downgrade();
         let shapes = shapes.clone();
         // A transform can move a shape on a draw-only frame without resizing its widget.
-        clock.connect_before_paint(|clock| clock.request_phase(gtk::gdk::FrameClockPhase::LAYOUT));
+        let before = clock
+            .connect_before_paint(|clock| clock.request_phase(gtk::gdk::FrameClockPhase::LAYOUT));
         // Run after GTK's layout handlers have allocated the children.
-        clock.connect_local("layout", true, move |_| {
+        let layout = clock.connect_local("layout", true, move |_| {
             let window = window.upgrade()?;
             let surface = window.surface()?;
             let region = cairo::Region::create();
@@ -146,6 +157,7 @@ pub fn track_input(window: &gtk::ApplicationWindow, shapes: impl Fn() -> Vec<Mor
             surface.set_input_region(&region);
             None
         });
+        handlers.replace(Some((clock, before, layout)));
     });
 }
 

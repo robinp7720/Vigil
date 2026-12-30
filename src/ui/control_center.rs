@@ -1,5 +1,6 @@
 mod audio;
 mod connectivity;
+mod dismiss_targets;
 mod notification_images;
 mod power;
 mod storage;
@@ -816,6 +817,7 @@ struct ControlCenterMotion {
     root: glib::WeakRef<gtk::Box>,
     panel: glib::WeakRef<MorphBin>,
     phase: Cell<ControlCenterMotionPhase>,
+    dismiss_targets: RefCell<Option<dismiss_targets::DismissTargets>>,
     dismiss_windows: RefCell<Vec<gtk::ApplicationWindow>>,
 }
 
@@ -826,6 +828,7 @@ impl ControlCenterMotion {
             root: root.downgrade(),
             panel: panel.downgrade(),
             phase: Cell::new(ControlCenterMotionPhase::Hidden),
+            dismiss_targets: RefCell::new(None),
             dismiss_windows: RefCell::new(Vec::new()),
         }
     }
@@ -834,8 +837,20 @@ impl ControlCenterMotion {
     /// output behind the panel so a click on the desktop, bar, or another monitor
     /// can dismiss it without relying on keyboard focus changes.
     fn show_dismiss_windows(self: &Rc<Self>, panel_window: &gtk::ApplicationWindow) {
-        if !self.dismiss_windows.borrow().is_empty() {
+        if self.dismiss_targets.borrow().is_some() || !self.dismiss_windows.borrow().is_empty() {
             return;
+        }
+        let motion = Rc::downgrade(self);
+        match dismiss_targets::DismissTargets::show(move || {
+            if let Some(motion) = motion.upgrade() {
+                motion.dismiss();
+            }
+        }) {
+            Ok(targets) => {
+                self.dismiss_targets.replace(Some(targets));
+                return;
+            }
+            Err(error) => tracing::debug!("using GTK click-away surfaces: {error:#}"),
         }
         let Some(application) = panel_window.application() else {
             return;
@@ -885,6 +900,7 @@ impl ControlCenterMotion {
     }
 
     fn hide_dismiss_windows(&self) {
+        self.dismiss_targets.take();
         for window in self.dismiss_windows.borrow_mut().drain(..) {
             window.close();
         }
@@ -997,8 +1013,11 @@ impl ControlCenterMotion {
 
     fn destroy(&self) {
         self.hide_now();
+        // The panel may never have been mapped. gtk_window_close only
+        // requests closure of realized windows; release GTK's toplevel
+        // reference even when presentation mode hid an unopened panel.
         if let Some(window) = self.window.upgrade() {
-            window.close();
+            window.destroy();
         }
     }
 }
@@ -1159,7 +1178,9 @@ impl ControlCenterView {
         window.set_margin(Edge::Right, right_margin);
         window.set_margin(Edge::Bottom, top_margin);
         window.set_exclusive_zone(-1);
-        window.set_keyboard_mode(KeyboardMode::OnDemand);
+        // Escape must work immediately after opening by shortcut or IPC.
+        // Unmapping the panel restores focus to the previous client.
+        window.set_keyboard_mode(KeyboardMode::Exclusive);
         window.set_monitor(Some(monitor));
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
