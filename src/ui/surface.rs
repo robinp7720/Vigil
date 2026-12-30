@@ -445,7 +445,7 @@ pub struct SurfaceRegistry {
     surfaces: BTreeMap<String, SurfaceHandle>,
     notification_stack: Option<NotificationStackHandle>,
     presentation_hidden: bool,
-    calendar_sender: Option<Sender<CalendarMonthRequest>>,
+    calendar_sender: Option<Sender<Option<CalendarMonthRequest>>>,
     dismissals: Rc<RefCell<Dismissals>>,
     context_dirty: Rc<ContextDirty>,
     suggestions: Rc<RefCell<SuggestionEngine>>,
@@ -472,19 +472,19 @@ impl SurfaceRegistry {
         }
     }
 
-    pub fn with_calendar_sender(sender: Sender<CalendarMonthRequest>) -> Self {
+    pub fn with_calendar_sender(sender: Sender<Option<CalendarMonthRequest>>) -> Self {
         Self::with_suggestion_engine(Some(sender), SuggestionEngine::default())
     }
 
     pub fn with_suggestion_engine(
-        calendar_sender: Option<Sender<CalendarMonthRequest>>,
+        calendar_sender: Option<Sender<Option<CalendarMonthRequest>>>,
         suggestions: SuggestionEngine,
     ) -> Self {
         Self::with_services(calendar_sender, suggestions, None)
     }
 
     pub fn with_services(
-        calendar_sender: Option<Sender<CalendarMonthRequest>>,
+        calendar_sender: Option<Sender<Option<CalendarMonthRequest>>>,
         suggestions: SuggestionEngine,
         notification_control: Option<NotificationControl>,
     ) -> Self {
@@ -1044,7 +1044,7 @@ enum SurfaceHandle {
 
 struct SurfaceRuntime {
     action_sender: Sender<ActionRequest>,
-    calendar_sender: Option<Sender<CalendarMonthRequest>>,
+    calendar_sender: Option<Sender<Option<CalendarMonthRequest>>>,
     dismissals: Rc<RefCell<Dismissals>>,
     context_dirty: Rc<ContextDirty>,
     suggestions: Rc<RefCell<SuggestionEngine>>,

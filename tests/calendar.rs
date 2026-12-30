@@ -8,9 +8,10 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use vigil::{
-    CalendarAgenda, CalendarAgendaEvent, CalendarEvent, CalendarMonthRequest, FreshnessConfig,
-    SourceHealth, SourceId, StateStore, StateUpdate, SystemUpdate, parse_calendar_agenda_json,
-    parse_calendar_json, spawn_calendar_agenda_source, spawn_calendar_source,
+    AppConfig, CalendarAgenda, CalendarAgendaEvent, CalendarEvent, CalendarMonthRequest,
+    FreshnessConfig, SourceHealth, SourceId, StateStore, StateUpdate, SystemUpdate,
+    parse_calendar_agenda_json, parse_calendar_json, spawn_calendar_agenda_source,
+    spawn_calendar_source,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -102,7 +103,12 @@ printf '%s\n' '{"healthy":true,"id":"gcalcli:1800000600:Design review","title":"
 
     let (sender, receiver) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
-    let handle = spawn_calendar_source(script_path, sender, cancelled.clone());
+    let handle = spawn_calendar_source(
+        script_path,
+        sender,
+        cancelled.clone(),
+        &AppConfig::default(),
+    );
 
     let first = receiver
         .recv_timeout(Duration::from_secs(2))
@@ -112,6 +118,7 @@ printf '%s\n' '{"healthy":true,"id":"gcalcli:1800000600:Design review","title":"
         .expect("health update");
 
     cancelled.store(true, Ordering::Relaxed);
+    handle.thread().unpark();
     handle.join().expect("join calendar source");
     fs::remove_dir_all(&temp_dir).ok();
 
@@ -149,7 +156,12 @@ printf '%s\n' '{"healthy":false,"error":"gcalcli unavailable"}'
 
     let (sender, receiver) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
-    let handle = spawn_calendar_source(script_path, sender, cancelled.clone());
+    let handle = spawn_calendar_source(
+        script_path,
+        sender,
+        cancelled.clone(),
+        &AppConfig::default(),
+    );
 
     let mut store = StateStore::new(FreshnessConfig::default());
     assert!(store.apply(
@@ -169,6 +181,7 @@ printf '%s\n' '{"healthy":false,"error":"gcalcli unavailable"}'
         .expect("calendar health update");
 
     cancelled.store(true, Ordering::Relaxed);
+    handle.thread().unpark();
     handle.join().expect("join calendar source");
     fs::remove_dir_all(&temp_dir).ok();
 
@@ -237,10 +250,14 @@ printf '%s\n' '{"healthy":true,"range_start":"2027-01-01","range_end":"2027-02-0
 
     let (sender, receiver) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
-    let (request_sender, handle) =
-        spawn_calendar_agenda_source(script_path, sender, cancelled.clone());
+    let (request_sender, handle) = spawn_calendar_agenda_source(
+        script_path,
+        sender,
+        cancelled.clone(),
+        &AppConfig::default(),
+    );
     request_sender
-        .send(CalendarMonthRequest::new(2027, 1).expect("request"))
+        .send(Some(CalendarMonthRequest::new(2027, 1).expect("request")))
         .expect("send month");
 
     let first = receiver
@@ -250,6 +267,7 @@ printf '%s\n' '{"healthy":true,"range_start":"2027-01-01","range_end":"2027-02-0
         .recv_timeout(Duration::from_secs(2))
         .expect("agenda health");
     cancelled.store(true, Ordering::Relaxed);
+    handle.thread().unpark();
     drop(request_sender);
     handle.join().expect("join agenda source");
     fs::remove_dir_all(&temp_dir).ok();
@@ -280,79 +298,261 @@ printf '%s\n' '{"healthy":true,"range_start":"2027-01-01","range_end":"2027-02-0
 }
 
 #[test]
-fn agenda_source_prefetches_neighbours_and_serves_them_instantly() {
-    let temp_dir = unique_temp_dir("calendar-prefetch");
-    fs::create_dir_all(&temp_dir).expect("create temp dir");
-    let script_path = temp_dir.join("next_event.sh");
-    let log_path = temp_dir.join("requests.log");
-    let slow_marker = temp_dir.join("slow");
+fn agenda_source_waits_for_demand_reuses_months_and_suspends() {
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = dir.path().join("calendar");
+    let log_path = dir.path().join("requests.log");
     write_script(
         &script_path,
-        &format!(
-            r#"#!/usr/bin/env bash
-printf '%s\n' "$3" >> '{log}'
-[[ -e '{slow}' ]] && sleep 2
-printf '{{"healthy":true,"range_start":"%s","range_end":"%s","events":[]}}\n' "$3" "$5"
+        r#"#!/usr/bin/env bash
+printf '%s\n' "$3" >> "$(dirname "$0")/requests.log"
+printf '{"healthy":true,"range_start":"%s","range_end":"%s","events":[]}\n' "$3" "$5"
 "#,
-            log = log_path.display(),
-            slow = slow_marker.display(),
-        ),
     );
-
     let (sender, receiver) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
-    let (request_sender, handle) =
-        spawn_calendar_agenda_source(script_path, sender, cancelled.clone());
-    request_sender
-        .send(CalendarMonthRequest::new(2027, 1).expect("request"))
-        .expect("send month");
-
-    let first = receiver
-        .recv_timeout(Duration::from_secs(2))
-        .expect("january agenda");
+    let mut config = AppConfig::default();
+    config.freshness.calendar_seconds = 1;
+    let (requests, handle) =
+        spawn_calendar_agenda_source(script_path, sender, cancelled.clone(), &config);
+    let jan = Some(CalendarMonthRequest::new(2027, 1).unwrap());
+    let feb = Some(CalendarMonthRequest::new(2027, 2).unwrap());
+    let receive = || {
+        let reply = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+            StateUpdate::Health {
+                source: SourceId::CalendarAgenda,
+                health: SourceHealth::Healthy
+            }
+        );
+        reply
+    };
+    assert!(receiver.recv_timeout(Duration::from_millis(100)).is_err());
+    assert!(!log_path.exists());
+    requests.send(jan).unwrap();
     assert!(matches!(
-        first,
+        receive(),
         StateUpdate::System(SystemUpdate::CalendarAgenda(Some(CalendarAgenda {
-            year: 2027,
             month: 1,
             ..
         })))
     ));
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        let log = fs::read_to_string(&log_path).unwrap_or_default();
-        if log.contains("2026-12-01") && log.contains("2027-02-01") {
-            break;
+    requests.send(jan).unwrap();
+    assert!(receiver.recv_timeout(Duration::from_millis(100)).is_err());
+    requests.send(feb).unwrap();
+    assert!(matches!(
+        receive(),
+        StateUpdate::System(SystemUpdate::CalendarAgenda(Some(CalendarAgenda {
+            month: 2,
+            ..
+        })))
+    ));
+    requests.send(jan).unwrap();
+    assert!(matches!(
+        receive(),
+        StateUpdate::CachedSystem {
+            value: SystemUpdate::CalendarAgenda(Some(CalendarAgenda { month: 1, .. })),
+            ..
         }
+    ));
+    requests.send(None).unwrap();
+    assert!(receiver.recv_timeout(Duration::from_millis(1150)).is_err());
+    assert_eq!(
+        fs::read_to_string(&log_path).unwrap(),
+        "2027-01-01\n2027-02-01\n"
+    );
+    requests.send(jan).unwrap();
+    assert!(matches!(
+        receive(),
+        StateUpdate::System(SystemUpdate::CalendarAgenda(Some(CalendarAgenda {
+            month: 1,
+            ..
+        })))
+    ));
+    assert_eq!(
+        fs::read_to_string(&log_path).unwrap(),
+        "2027-01-01\n2027-02-01\n2027-01-01\n"
+    );
+    drop(requests);
+    handle.join().unwrap();
+}
+
+#[test]
+fn closing_calendar_cancels_running_backend_without_false_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = dir.path().join("calendar");
+    let marker = dir.path().join("running");
+    write_script(
+        &script_path,
+        r#"#!/usr/bin/env bash
+if [[ "$3" == 2027-01-01 ]]; then
+    echo "$$" > "$(dirname "$0")/running"
+    exec sleep 30
+fi
+printf '{"healthy":true,"range_start":"%s","range_end":"%s","events":[]}\n' "$3" "$5"
+"#,
+    );
+    let (sender, receiver) = mpsc::channel();
+    let (requests, handle) = spawn_calendar_agenda_source(
+        script_path,
+        sender,
+        Arc::new(AtomicBool::new(false)),
+        &AppConfig::default(),
+    );
+    requests
+        .send(Some(CalendarMonthRequest::new(2027, 1).unwrap()))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while fs::read_to_string(&marker)
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pid = fs::read_to_string(&marker).unwrap();
+    requests.send(None).unwrap();
+    let process = PathBuf::from(format!("/proc/{}", pid.trim()));
+    while process.exists() {
         assert!(
             std::time::Instant::now() < deadline,
-            "neighbouring months were not prefetched: {log:?}"
+            "hidden calendar kept running its helper"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(10));
     }
-    std::thread::sleep(Duration::from_millis(100));
-    while receiver.try_recv().is_ok() {}
-    fs::write(&slow_marker, "").expect("slow marker");
-
-    request_sender
-        .send(CalendarMonthRequest::new(2027, 2).expect("request"))
-        .expect("send month");
-    let cached = receiver
-        .recv_timeout(Duration::from_millis(300))
-        .expect("prefetched february agenda without waiting on the backend");
-
-    cancelled.store(true, Ordering::Relaxed);
-    drop(request_sender);
-    handle.join().expect("join agenda source");
-    fs::remove_dir_all(&temp_dir).ok();
-
-    assert_eq!(
-        cached,
+    requests
+        .send(Some(CalendarMonthRequest::new(2027, 2).unwrap()))
+        .unwrap();
+    assert!(matches!(
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
         StateUpdate::System(SystemUpdate::CalendarAgenda(Some(CalendarAgenda {
-            year: 2027,
             month: 2,
-            events: Vec::new(),
+            ..
         })))
+    ));
+    drop(requests);
+    handle.join().unwrap();
+}
+
+#[test]
+fn calendar_retries_after_configured_failure_delay() {
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = dir.path().join("calendar");
+    write_script(
+        &script_path,
+        r#"#!/usr/bin/env bash
+marker="$(dirname "$0")/retry"
+if [[ ! -e "$marker" ]]; then
+    : > "$marker"
+    printf '{"healthy":false,"error":"offline"}\n'
+else
+    printf '{"healthy":true,"empty":true}\n'
+fi
+"#,
     );
+    let mut config = AppConfig::default();
+    config.retry_backoff.calendar_seconds = 1;
+    let (sender, receiver) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let handle = spawn_calendar_source(script_path, sender, cancelled.clone(), &config);
+    assert!(matches!(
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+        StateUpdate::Health {
+            source: SourceId::Calendar,
+            health: SourceHealth::Disconnected { .. }
+        }
+    ));
+    assert!(receiver.recv_timeout(Duration::from_millis(500)).is_err());
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+        StateUpdate::System(SystemUpdate::Calendar(None))
+    );
+    cancelled.store(true, Ordering::Relaxed);
+    handle.thread().unpark();
+    handle.join().unwrap();
+}
+
+#[test]
+fn repeated_failures_and_cache_hits_do_not_postpone_expiry() {
+    let mut store = StateStore::new(FreshnessConfig {
+        calendar_seconds: 60,
+        ..Default::default()
+    });
+    let event = SystemUpdate::Calendar(Some(CalendarEvent {
+        id: "event".into(),
+        title: "Reminder".into(),
+        location: None,
+        start_epoch: 200,
+        end_epoch: Some(300),
+        changed_at: 0,
+    }));
+    let agenda = SystemUpdate::CalendarAgenda(Some(CalendarAgenda {
+        year: 2027,
+        month: 1,
+        events: vec![],
+    }));
+    for (source, value) in [
+        (SourceId::Calendar, event.clone()),
+        (SourceId::CalendarAgenda, agenda.clone()),
+    ] {
+        store.apply(StateUpdate::System(value.clone()), 100);
+        store.apply(
+            StateUpdate::CachedSystem {
+                value,
+                fetched_at: 100,
+            },
+            145,
+        );
+        store.apply(
+            StateUpdate::Health {
+                source,
+                health: SourceHealth::Healthy,
+            },
+            145,
+        );
+        for now in [150, 155, 160] {
+            store.apply(
+                StateUpdate::Health {
+                    source,
+                    health: SourceHealth::Disconnected {
+                        message: "offline".into(),
+                    },
+                },
+                now,
+            );
+        }
+    }
+    assert!(!store.expire(160));
+    assert!(store.snapshot().system.calendar.is_some());
+    assert!(store.snapshot().system.calendar_agenda.is_some());
+    assert!(store.expire(161));
+    assert!(store.snapshot().system.calendar.is_none());
+    assert!(store.snapshot().system.calendar_agenda.is_none());
+    for (source, value) in [
+        (SourceId::Calendar, event),
+        (SourceId::CalendarAgenda, agenda),
+    ] {
+        assert!(matches!(
+            store.snapshot().system.source_health.get(&source),
+            Some(SourceHealth::Disconnected { .. })
+        ));
+        assert!(store.apply(StateUpdate::System(value), 180));
+        assert_eq!(
+            store.snapshot().system.source_health.get(&source),
+            Some(&SourceHealth::Healthy)
+        );
+    }
+}
+
+#[test]
+fn agenda_keeps_distinct_occurrences_of_the_same_recurring_event() {
+    let request = CalendarMonthRequest::new(2027, 1).unwrap();
+    let agenda = parse_calendar_agenda_json(r#"{"healthy":true,"range_start":"2027-01-01","range_end":"2027-02-01","events":[
+        {"id":"weekly","title":"Review","start_epoch":1800000000,"end_epoch":1800000300,"all_day":false},
+        {"id":"weekly","title":"Review","start_epoch":1800604800,"end_epoch":1800605100,"all_day":false},
+        {"id":"weekly","title":"Review","start_epoch":1800000000,"end_epoch":1800000300,"all_day":false}
+    ]}"#,request).unwrap();
+    assert_eq!(agenda.events.len(), 2);
 }

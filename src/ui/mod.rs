@@ -762,18 +762,20 @@ fn start_runtime(config: AppConfig, config_path: &Path) -> Result<(UiRuntime, Ru
         notification_control.clone(),
     )?);
 
-    let mut calendar_sender: Option<Sender<CalendarMonthRequest>> = None;
+    let mut calendar_sender: Option<Sender<Option<CalendarMonthRequest>>> = None;
     match resolve_calendar_script(config_path) {
         Some(calendar_script) => {
             joins.push(crate::spawn_calendar_source(
                 calendar_script.clone(),
                 state_tx.clone(),
                 Arc::clone(&cancelled),
+                &config,
             ));
             let (sender, handle) = spawn_calendar_agenda_source(
                 calendar_script,
                 state_tx.clone(),
                 Arc::clone(&cancelled),
+                &config,
             );
             calendar_sender = Some(sender);
             joins.push(handle);

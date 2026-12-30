@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{
     Arc,
@@ -13,16 +13,11 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CalendarAgenda, CalendarAgendaEvent, CalendarEvent, SourceHealth, SourceId, StateUpdate,
-    SystemUpdate,
+    AppConfig, CalendarAgenda, CalendarAgendaEvent, CalendarEvent, SourceHealth, SourceId,
+    StateUpdate, SystemUpdate,
 };
 
-const POLL_INTERVAL: Duration = Duration::from_secs(30);
-const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// Neighbouring months older than this are fetched again in the background.
-const PREFETCH_MAX_AGE: Duration = Duration::from_secs(300);
-/// Cached months older than this are dropped instead of being shown while loading.
-const MONTH_CACHE_MAX_AGE: Duration = Duration::from_secs(1800);
+use super::{current_epoch_seconds, sleep_with_cancellation};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CalendarMonthRequest {
@@ -36,34 +31,6 @@ impl CalendarMonthRequest {
             bail!("calendar month must be between 1 and 12");
         }
         Ok(Self { year, month })
-    }
-
-    fn previous(self) -> Self {
-        if self.month == 1 {
-            Self {
-                year: self.year - 1,
-                month: 12,
-            }
-        } else {
-            Self {
-                month: self.month - 1,
-                ..self
-            }
-        }
-    }
-
-    fn next(self) -> Self {
-        if self.month == 12 {
-            Self {
-                year: self.year + 1,
-                month: 1,
-            }
-        } else {
-            Self {
-                month: self.month + 1,
-                ..self
-            }
-        }
     }
 
     fn range(self) -> (String, String) {
@@ -93,6 +60,8 @@ pub struct CalendarRecord {
 
 #[derive(Debug, Deserialize)]
 struct CalendarPayload {
+    #[serde(default)]
+    fetched_at: Option<i64>,
     healthy: bool,
     #[serde(default)]
     empty: bool,
@@ -102,6 +71,8 @@ struct CalendarPayload {
 
 #[derive(Clone, Debug, Deserialize)]
 struct CalendarAgendaPayload {
+    #[serde(default)]
+    fetched_at: Option<i64>,
     healthy: bool,
     #[serde(default)]
     error: Option<String>,
@@ -109,12 +80,6 @@ struct CalendarAgendaPayload {
     range_end: String,
     #[serde(default)]
     events: Vec<CalendarAgendaEvent>,
-}
-
-enum CalendarSourceOutcome {
-    Event(CalendarRecord),
-    Empty,
-    Disconnected(String),
 }
 
 pub fn parse_calendar_json(text: &str) -> Result<CalendarRecord> {
@@ -133,182 +98,284 @@ pub fn parse_calendar_json(text: &str) -> Result<CalendarRecord> {
     Ok(record)
 }
 
+struct CalendarSource {
+    script: PathBuf,
+    refresh: Duration,
+    retry: Duration,
+}
+
+struct Sample {
+    result: Result<SystemUpdate, String>,
+    fetched_at: i64,
+    cached: bool,
+    received: Instant,
+    refresh_after: Duration,
+}
+
+impl Sample {
+    fn remaining(&self) -> Duration {
+        self.refresh_after.saturating_sub(self.received.elapsed())
+    }
+
+    fn publish(&self, sender: &Sender<StateUpdate>, source: SourceId, replay: bool) -> bool {
+        let health = match &self.result {
+            Ok(value) => {
+                let update = if replay || self.cached {
+                    StateUpdate::CachedSystem {
+                        value: value.clone(),
+                        fetched_at: self.fetched_at,
+                    }
+                } else {
+                    StateUpdate::System(value.clone())
+                };
+                if sender.send(update).is_err() {
+                    return false;
+                }
+                SourceHealth::Healthy
+            }
+            Err(message) => SourceHealth::Disconnected {
+                message: message.clone(),
+            },
+        };
+        sender.send(StateUpdate::Health { source, health }).is_ok()
+    }
+}
+
+impl CalendarSource {
+    fn new(script: PathBuf, config: &AppConfig) -> Self {
+        // Leave headroom for the backend before the last good sample expires.
+        let freshness = config.freshness.calendar_seconds;
+        let refresh = freshness
+            .saturating_sub((freshness / 5).min(5))
+            .clamp(1, 120);
+        Self {
+            script,
+            refresh: Duration::from_secs(refresh),
+            retry: Duration::from_secs(config.retry_backoff.calendar_seconds.max(1)),
+        }
+    }
+
+    fn fetch(
+        &self,
+        month: Option<CalendarMonthRequest>,
+        cancelled: impl FnMut() -> bool,
+    ) -> Sample {
+        let result = self.read(month, cancelled);
+        let now = current_epoch_seconds();
+        let (result, fetched_at, refresh_after) = match result {
+            Ok((value, fetched_at)) => {
+                let fetched_at = fetched_at.unwrap_or(now).min(now);
+                let age = Duration::from_secs(now.abs_diff(fetched_at));
+                let mut delay = self.refresh.saturating_sub(age).max(Duration::from_secs(1));
+                if let SystemUpdate::Calendar(Some(event)) = &value {
+                    // Pick up a following event as soon as the current one ends.
+                    let end = event
+                        .end_epoch
+                        .unwrap_or_default()
+                        .max(event.start_epoch.saturating_add(1));
+                    if end > now {
+                        delay = delay.min(Duration::from_secs(now.abs_diff(end)));
+                    }
+                }
+                (Ok(value), fetched_at, delay)
+            }
+            Err(error) => (Err(format!("{error:#}")), now, self.retry),
+        };
+        Sample {
+            result,
+            fetched_at,
+            cached: fetched_at < now,
+            received: Instant::now(),
+            refresh_after,
+        }
+    }
+
+    fn read(
+        &self,
+        month: Option<CalendarMonthRequest>,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<(SystemUpdate, Option<i64>)> {
+        let mut command = Command::new(&self.script);
+        command.env(
+            "NEXT_EVENT_CACHE_TTL_SECS",
+            self.refresh.as_secs().to_string(),
+        );
+        if let Some(month) = month {
+            let (start, end) = month.range();
+            command.args(["--agenda-json", "--from", &start, "--to", &end]);
+        } else {
+            command.arg("--json");
+        }
+        let output =
+            crate::process::output_until(&mut command, crate::process::COMMAND_TIMEOUT, cancelled)
+                .with_context(|| format!("failed to execute {}", self.script.display()))?;
+        if !output.status.success() {
+            bail!(
+                "calendar script failed with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let text = std::str::from_utf8(&output.stdout).context("calendar output was not UTF-8")?;
+        if let Some(month) = month {
+            let (agenda, fetched_at) = parse_agenda(text, month)?;
+            return Ok((SystemUpdate::CalendarAgenda(Some(agenda)), fetched_at));
+        }
+
+        let payload: CalendarPayload =
+            serde_json::from_str(text).context("failed to parse calendar source payload")?;
+        if !payload.healthy {
+            bail!(
+                "{}",
+                payload
+                    .error
+                    .filter(|message| !message.trim().is_empty())
+                    .unwrap_or_else(|| "calendar source reported an unhealthy backend".to_string())
+            );
+        }
+        let event = if payload.empty {
+            None
+        } else {
+            let record = parse_calendar_json(text)?;
+            Some(CalendarEvent {
+                id: record.id,
+                title: record.title,
+                location: record.location,
+                start_epoch: record.start_epoch,
+                end_epoch: Some(record.end_epoch),
+                changed_at: 0,
+            })
+        };
+        Ok((SystemUpdate::Calendar(event), payload.fetched_at))
+    }
+}
+
 pub fn spawn_calendar_source(
     script_path: PathBuf,
     sender: Sender<StateUpdate>,
     cancelled: Arc<AtomicBool>,
+    config: &AppConfig,
 ) -> thread::JoinHandle<()> {
+    let source = CalendarSource::new(script_path, config);
     thread::spawn(move || {
-        loop {
-            if cancelled.load(Ordering::Relaxed) {
-                break;
-            }
-
-            if !publish_once(&script_path, &sender) {
-                break;
-            }
-
-            if !sleep_until_next_poll(&cancelled) {
+        while !cancelled.load(Ordering::Relaxed) {
+            let sample = source.fetch(None, || cancelled.load(Ordering::Relaxed));
+            if cancelled.load(Ordering::Relaxed)
+                || !sample.publish(&sender, SourceId::Calendar, false)
+                || !sleep_with_cancellation(sample.remaining(), &cancelled)
+            {
                 break;
             }
         }
     })
 }
 
+/// A mapped calendar sends its selected month. None suspends all monthly work.
 pub fn spawn_calendar_agenda_source(
     script_path: PathBuf,
     sender: Sender<StateUpdate>,
     cancelled: Arc<AtomicBool>,
-) -> (Sender<CalendarMonthRequest>, thread::JoinHandle<()>) {
-    let (request_sender, request_receiver) = mpsc::channel();
+    config: &AppConfig,
+) -> (Sender<Option<CalendarMonthRequest>>, thread::JoinHandle<()>) {
+    let (request_sender, requests) = mpsc::channel();
+    let mut source = CalendarSource::new(script_path, config);
+    // Let an open month refresh just before the next-event cache. Otherwise
+    // both requests could launch the same backend as their shared data expires.
+    source.refresh -= Duration::from_secs((source.refresh.as_secs() / 10).min(5));
     let handle = thread::spawn(move || {
-        let mut active_request = None;
-        let mut pending_request = None;
-        let mut elapsed = POLL_INTERVAL;
-        let mut months: HashMap<CalendarMonthRequest, (CalendarAgenda, Instant)> = HashMap::new();
-        loop {
-            if cancelled.load(Ordering::Relaxed) {
-                break;
-            }
-
-            let received = match pending_request.take() {
-                Some(request) => Ok(request),
-                None => request_receiver.recv_timeout(CANCEL_POLL_INTERVAL),
-            };
-            match received {
-                Ok(request) => {
-                    let request = latest_request(request, &request_receiver);
-                    active_request = Some(request);
-                    elapsed = POLL_INTERVAL;
-                    months.retain(|_, (_, fetched)| fetched.elapsed() < MONTH_CACHE_MAX_AGE);
-                    // Show the remembered month at once; the fetch below refreshes it.
-                    if let Some((agenda, _)) = months.get(&request)
-                        && !send_agenda(&sender, agenda.clone())
-                    {
-                        break;
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    elapsed = elapsed.saturating_add(CANCEL_POLL_INTERVAL);
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-
-            if elapsed < POLL_INTERVAL {
-                continue;
-            }
-            let Some(request) = active_request else {
-                continue;
-            };
-            let published = match read_calendar_agenda(&script_path, request) {
-                Ok(agenda) => {
-                    months.insert(request, (agenda.clone(), Instant::now()));
-                    send_agenda(&sender, agenda)
-                }
-                Err(error) => sender
-                    .send(StateUpdate::Health {
-                        source: SourceId::CalendarAgenda,
-                        health: SourceHealth::Disconnected {
-                            message: error.to_string(),
-                        },
-                    })
-                    .is_ok(),
-            };
-            if !published {
-                break;
-            }
-            elapsed = Duration::ZERO;
-
-            for neighbour in [request.next(), request.previous()] {
-                if months
-                    .get(&neighbour)
-                    .is_some_and(|(_, fetched)| fetched.elapsed() < PREFETCH_MAX_AGE)
-                {
-                    continue;
-                }
-                // A new request from the panel wins over prefetching.
-                match request_receiver.try_recv() {
+        let mut active = None;
+        let mut months: HashMap<CalendarMonthRequest, Sample> = HashMap::new();
+        let mut changed = false;
+        while !cancelled.load(Ordering::Relaxed) {
+            if !changed {
+                let delay = active
+                    .and_then(|month| months.get(&month))
+                    .map_or(Duration::MAX, Sample::remaining);
+                match requests.recv_timeout(delay.min(Duration::from_millis(500))) {
                     Ok(request) => {
-                        pending_request = Some(request);
-                        break;
+                        let request = requests.try_iter().last().unwrap_or(request);
+                        changed = active != request;
+                        active = request;
                     }
-                    Err(TryRecvError::Disconnected) => break,
-                    Err(TryRecvError::Empty) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                if cancelled.load(Ordering::Relaxed) {
+            }
+
+            let Some(request) = active else {
+                changed = false;
+                continue;
+            };
+            months.retain(|_, sample| !sample.remaining().is_zero());
+            if let Some(sample) = months.get(&request) {
+                if changed && !sample.publish(&sender, SourceId::CalendarAgenda, true) {
                     break;
                 }
-                if let Ok(agenda) = read_calendar_agenda(&script_path, neighbour) {
-                    months.insert(neighbour, (agenda, Instant::now()));
-                }
+                changed = false;
+                continue;
             }
+
+            // Changing the selected month or hiding the panel cancels the entire
+            // helper process group. Never publish an obsolete reply as an error.
+            let mut closed = false;
+            let mut interrupted = false;
+            let sample = source.fetch(Some(request), || {
+                closed =
+                    cancelled.load(Ordering::Relaxed) || !drain_requests(&requests, &mut active);
+                interrupted = active != Some(request);
+                closed || interrupted
+            });
+            if closed
+                || cancelled.load(Ordering::Relaxed)
+                || !drain_requests(&requests, &mut active)
+            {
+                break;
+            }
+            changed = interrupted || active != Some(request);
+            if changed {
+                continue;
+            }
+            if !sample.publish(&sender, SourceId::CalendarAgenda, false) {
+                break;
+            }
+            if months.len() >= 4
+                && let Some(oldest) = months
+                    .iter()
+                    .min_by_key(|(_, value)| value.received)
+                    .map(|(key, _)| *key)
+            {
+                months.remove(&oldest);
+            }
+            months.insert(request, sample);
         }
     });
     (request_sender, handle)
 }
 
-fn latest_request(
-    first: CalendarMonthRequest,
-    receiver: &Receiver<CalendarMonthRequest>,
-) -> CalendarMonthRequest {
-    let mut latest = first;
+fn drain_requests(
+    requests: &Receiver<Option<CalendarMonthRequest>>,
+    active: &mut Option<CalendarMonthRequest>,
+) -> bool {
     loop {
-        match receiver.try_recv() {
-            Ok(request) => latest = request,
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => return latest,
+        match requests.try_recv() {
+            Ok(request) => *active = request,
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => return false,
         }
     }
-}
-
-fn send_agenda(sender: &Sender<StateUpdate>, agenda: CalendarAgenda) -> bool {
-    sender
-        .send(StateUpdate::System(SystemUpdate::CalendarAgenda(Some(
-            agenda,
-        ))))
-        .is_ok()
-        && sender
-            .send(StateUpdate::Health {
-                source: SourceId::CalendarAgenda,
-                health: SourceHealth::Healthy,
-            })
-            .is_ok()
-}
-
-fn read_calendar_agenda(
-    script_path: &Path,
-    request: CalendarMonthRequest,
-) -> Result<CalendarAgenda> {
-    let (range_start, range_end) = request.range();
-    let output = Command::new(script_path)
-        .args([
-            "--agenda-json",
-            "--from",
-            range_start.as_str(),
-            "--to",
-            range_end.as_str(),
-        ])
-        .output()
-        .with_context(|| format!("failed to execute {}", script_path.display()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!(
-            "calendar agenda script failed{}",
-            if stderr.is_empty() {
-                String::new()
-            } else {
-                format!(": {stderr}")
-            }
-        );
-    }
-
-    let text = String::from_utf8(output.stdout).context("calendar agenda output was not UTF-8")?;
-    parse_calendar_agenda_json(text.trim(), request)
 }
 
 pub fn parse_calendar_agenda_json(
     text: &str,
     request: CalendarMonthRequest,
 ) -> Result<CalendarAgenda> {
+    parse_agenda(text, request).map(|(agenda, _)| agenda)
+}
+
+fn parse_agenda(
+    text: &str,
+    request: CalendarMonthRequest,
+) -> Result<(CalendarAgenda, Option<i64>)> {
     let (range_start, range_end) = request.range();
     let mut payload: CalendarAgendaPayload =
         serde_json::from_str(text).context("failed to parse calendar agenda JSON")?;
@@ -328,12 +395,19 @@ pub fn parse_calendar_agenda_json(
     payload.events.sort_by(|left, right| {
         (left.start_epoch, &left.title, &left.id).cmp(&(right.start_epoch, &right.title, &right.id))
     });
-    payload.events.dedup_by(|left, right| left.id == right.id);
-    Ok(CalendarAgenda {
-        year: request.year,
-        month: request.month,
-        events: payload.events,
-    })
+    // An ID can represent an entire recurring series.
+    let mut seen = std::collections::HashSet::new();
+    payload
+        .events
+        .retain(|event| seen.insert((event.start_epoch, event.id.clone())));
+    Ok((
+        CalendarAgenda {
+            year: request.year,
+            month: request.month,
+            events: payload.events,
+        },
+        payload.fetched_at,
+    ))
 }
 
 fn validate_agenda_events(events: &[CalendarAgendaEvent]) -> Result<()> {
@@ -352,111 +426,4 @@ fn validate_agenda_events(events: &[CalendarAgendaEvent]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn publish_once(script_path: &Path, sender: &Sender<StateUpdate>) -> bool {
-    match read_calendar(script_path) {
-        Ok(CalendarSourceOutcome::Event(record)) => {
-            let event = CalendarEvent {
-                id: record.id,
-                title: record.title,
-                location: record.location,
-                start_epoch: record.start_epoch,
-                end_epoch: Some(record.end_epoch),
-                changed_at: 0,
-            };
-            sender
-                .send(StateUpdate::System(SystemUpdate::Calendar(Some(event))))
-                .is_ok()
-                && sender
-                    .send(StateUpdate::Health {
-                        source: SourceId::Calendar,
-                        health: SourceHealth::Healthy,
-                    })
-                    .is_ok()
-        }
-        Ok(CalendarSourceOutcome::Empty) => {
-            sender
-                .send(StateUpdate::System(SystemUpdate::Calendar(None)))
-                .is_ok()
-                && sender
-                    .send(StateUpdate::Health {
-                        source: SourceId::Calendar,
-                        health: SourceHealth::Healthy,
-                    })
-                    .is_ok()
-        }
-        Ok(CalendarSourceOutcome::Disconnected(message)) => sender
-            .send(StateUpdate::Health {
-                source: SourceId::Calendar,
-                health: SourceHealth::Disconnected { message },
-            })
-            .is_ok(),
-        Err(error) => sender
-            .send(StateUpdate::Health {
-                source: SourceId::Calendar,
-                health: SourceHealth::Disconnected {
-                    message: error.to_string(),
-                },
-            })
-            .is_ok(),
-    }
-}
-
-fn read_calendar(script_path: &Path) -> Result<CalendarSourceOutcome, anyhow::Error> {
-    let output = Command::new(script_path)
-        .arg("--json")
-        .output()
-        .with_context(|| format!("failed to execute {}", script_path.display()))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let status = output.status.code().map_or_else(
-            || "terminated by signal".to_string(),
-            |code| format!("exit code {code}"),
-        );
-        let message = if stderr.is_empty() {
-            format!("calendar script failed with {status}")
-        } else {
-            format!("calendar script failed with {status}: {stderr}")
-        };
-        return Ok(CalendarSourceOutcome::Disconnected(message));
-    }
-
-    let stdout =
-        String::from_utf8(output.stdout).context("calendar script output was not UTF-8")?;
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return Ok(CalendarSourceOutcome::Disconnected(
-            "calendar script returned empty output".to_string(),
-        ));
-    }
-
-    let payload: CalendarPayload =
-        serde_json::from_str(trimmed).context("failed to parse calendar source payload")?;
-    if !payload.healthy {
-        return Ok(CalendarSourceOutcome::Disconnected(
-            payload
-                .error
-                .filter(|message| !message.trim().is_empty())
-                .unwrap_or_else(|| "calendar source reported an unhealthy backend".to_string()),
-        ));
-    }
-    if payload.empty {
-        return Ok(CalendarSourceOutcome::Empty);
-    }
-
-    Ok(CalendarSourceOutcome::Event(parse_calendar_json(trimmed)?))
-}
-
-fn sleep_until_next_poll(cancelled: &AtomicBool) -> bool {
-    let mut elapsed = Duration::ZERO;
-    while elapsed < POLL_INTERVAL {
-        if cancelled.load(Ordering::Relaxed) {
-            return false;
-        }
-        thread::sleep(CANCEL_POLL_INTERVAL);
-        elapsed += CANCEL_POLL_INTERVAL;
-    }
-    true
 }

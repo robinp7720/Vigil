@@ -72,6 +72,11 @@ pub enum StateUpdate {
     Outputs(Vec<OutputState>),
     FocusedOutput(Option<String>),
     System(SystemUpdate),
+    /// Replaying a cached value must not extend its freshness window.
+    CachedSystem {
+        value: SystemUpdate,
+        fetched_at: i64,
+    },
     Activity(ActivityUpdate),
     Health {
         source: SourceId,

@@ -34,10 +34,15 @@ impl StateStore {
     }
 
     pub fn apply(&mut self, update: StateUpdate, observed_at: i64) -> bool {
+        let observed_at = match &update {
+            StateUpdate::CachedSystem { fetched_at, .. } => observed_at.min(*fetched_at),
+            _ => observed_at,
+        };
         let source = source_for_update(&update);
-        self.observed_at.insert(source, observed_at);
-
         let refreshes_health = !matches!(&update, StateUpdate::Health { .. });
+        if refreshes_health {
+            self.observed_at.insert(source, observed_at);
+        }
         let mut dirty = match update {
             StateUpdate::Outputs(outputs) => {
                 let next_outputs = normalize_outputs(outputs, &self.snapshot.outputs, observed_at);
@@ -56,14 +61,13 @@ impl StateStore {
                     true
                 }
             }
-            StateUpdate::System(system_update) => {
-                self.apply_system_update(system_update, observed_at)
-            }
+            StateUpdate::System(system_update)
+            | StateUpdate::CachedSystem {
+                value: system_update,
+                ..
+            } => self.apply_system_update(system_update, observed_at),
             StateUpdate::Activity(activity_update) => self.apply_activity_update(activity_update),
-            StateUpdate::Health { source, health } => {
-                self.observed_at.insert(source, observed_at);
-                self.set_source_health(source, health)
-            }
+            StateUpdate::Health { source, health } => self.set_source_health(source, health),
         };
 
         if refreshes_health && !matches!(source, SourceId::Clock) {
@@ -534,23 +538,25 @@ fn finish_activity(snapshot: &mut BarSnapshot, id: &str, finished_at: i64, exit_
 fn source_for_update(update: &StateUpdate) -> SourceId {
     match update {
         StateUpdate::Outputs(_) | StateUpdate::FocusedOutput(_) => SourceId::Compositor,
-        StateUpdate::System(update) => match update {
-            SystemUpdate::KeyboardLayout(_) => SourceId::Compositor,
-            SystemUpdate::Resources(_) => SourceId::Resources,
-            SystemUpdate::Storage(_) => SourceId::Storage,
-            SystemUpdate::AiUsage(_) => SourceId::AiUsage,
-            SystemUpdate::Network(_) => SourceId::Network,
-            SystemUpdate::Bluetooth(_) => SourceId::Bluetooth,
-            SystemUpdate::Audio(_) => SourceId::Audio,
-            SystemUpdate::Brightness(_) => SourceId::Brightness,
-            SystemUpdate::Power(_) => SourceId::Power,
-            SystemUpdate::Clock(_) => SourceId::Clock,
-            SystemUpdate::Media(_) => SourceId::Media,
-            SystemUpdate::Calendar(_) => SourceId::Calendar,
-            SystemUpdate::CalendarAgenda(_) => SourceId::CalendarAgenda,
-            SystemUpdate::Timers(_) => SourceId::Timers,
-            SystemUpdate::Notifications(_) => SourceId::Notifications,
-        },
+        StateUpdate::System(update) | StateUpdate::CachedSystem { value: update, .. } => {
+            match update {
+                SystemUpdate::KeyboardLayout(_) => SourceId::Compositor,
+                SystemUpdate::Resources(_) => SourceId::Resources,
+                SystemUpdate::Storage(_) => SourceId::Storage,
+                SystemUpdate::AiUsage(_) => SourceId::AiUsage,
+                SystemUpdate::Network(_) => SourceId::Network,
+                SystemUpdate::Bluetooth(_) => SourceId::Bluetooth,
+                SystemUpdate::Audio(_) => SourceId::Audio,
+                SystemUpdate::Brightness(_) => SourceId::Brightness,
+                SystemUpdate::Power(_) => SourceId::Power,
+                SystemUpdate::Clock(_) => SourceId::Clock,
+                SystemUpdate::Media(_) => SourceId::Media,
+                SystemUpdate::Calendar(_) => SourceId::Calendar,
+                SystemUpdate::CalendarAgenda(_) => SourceId::CalendarAgenda,
+                SystemUpdate::Timers(_) => SourceId::Timers,
+                SystemUpdate::Notifications(_) => SourceId::Notifications,
+            }
+        }
         StateUpdate::Activity(_) => SourceId::Activity,
         StateUpdate::Health { source, .. } => *source,
     }

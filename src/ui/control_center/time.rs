@@ -11,37 +11,50 @@ pub(super) struct TimerRowWidgets {
 
 pub(super) type TimerWidgets = BTreeMap<String, TimerRowWidgets>;
 
-#[derive(Clone)]
+type CalendarDay = (i32, u32, i32);
+
 pub(super) struct TimePage {
     pub(super) root: gtk::Box,
-    pub(super) clock: gtk::Label,
-    pub(super) date: gtk::Label,
-    pub(super) view_stack: gtk::Stack,
-    pub(super) calendar_tab: gtk::ToggleButton,
-    pub(super) calendar: gtk::Calendar,
-    pub(super) agenda_title: gtk::Label,
-    pub(super) agenda_list: gtk::Box,
-    pub(super) agenda_empty: gtk::Label,
-    pub(super) agenda_status: gtk::Label,
-    pub(super) requested_month: Rc<Cell<Option<(i32, u32)>>>,
-    pub(super) rendered_agenda: Rc<RefCell<Option<AgendaRenderKey>>>,
-    pub(super) expanded_event: Rc<RefCell<Option<String>>>,
-    pub(super) agenda_details: Rc<RefCell<BTreeMap<String, gtk::Box>>>,
-    pub(super) latest_spec: Rc<RefCell<ControlCenterSpec>>,
-    pub(super) calendar_action: ActionHandle,
-    pub(super) calendar_sender: Option<Sender<CalendarMonthRequest>>,
+    clock: gtk::Label,
+    date: gtk::Label,
+    view_stack: gtk::Stack,
+    calendar_tab: gtk::ToggleButton,
+    calendar: gtk::Calendar,
+    agenda_title: gtk::Label,
+    agenda_list: gtk::Box,
+    agenda_empty: gtk::Label,
+    agenda_status: gtk::Label,
+    requested_month: Cell<Option<CalendarMonthRequest>>,
+    load_queued: Cell<bool>,
+    marked_month: Cell<Option<(i32, u32)>>,
+    rendered_day: Cell<Option<CalendarDay>>,
+    expanded_event: Rc<RefCell<Option<String>>>,
+    agenda_details: Rc<RefCell<BTreeMap<String, gtk::Box>>>,
+    clock_epoch: Cell<i64>,
+    today: Cell<Option<CalendarDay>>,
+    timezone: RefCell<Option<glib::GString>>,
+    agenda: RefCell<Option<CalendarAgenda>>,
+    agenda_error: RefCell<Option<String>>,
+    calendar_action: ActionHandle,
+    calendar_sender: Option<Sender<Option<CalendarMonthRequest>>>,
     pub(super) timer_list: gtk::Box,
     pub(super) timer_empty: gtk::Label,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct AgendaRenderKey {
-    pub(super) year: i32,
-    pub(super) month: u32,
-    pub(super) day: i32,
-    pub(super) loaded: bool,
-    pub(super) events: Vec<CalendarAgendaEvent>,
-    pub(super) error: Option<String>,
+impl TimePage {
+    fn suspend(&self) {
+        if self.requested_month.take().is_some()
+            && let Some(sender) = &self.calendar_sender
+        {
+            let _ = sender.send(None);
+        }
+    }
+}
+
+impl Drop for TimePage {
+    fn drop(&mut self) {
+        self.suspend();
+    }
 }
 
 pub(super) fn build_time_page(
@@ -49,8 +62,8 @@ pub(super) fn build_time_page(
     action_sender: Sender<ActionRequest>,
     errors: Rc<RefCell<ControlCenterErrors>>,
     navigation: NavigationUi,
-    calendar_sender: Option<Sender<CalendarMonthRequest>>,
-) -> TimePage {
+    calendar_sender: Option<Sender<Option<CalendarMonthRequest>>>,
+) -> Rc<TimePage> {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
     root.add_css_class("control-page");
     root.add_css_class("time-page");
@@ -125,6 +138,7 @@ pub(super) fn build_time_page(
     let agenda_status = gtk::Label::new(Some("Loading calendar…"));
     agenda_status.add_css_class("calendar-status");
     agenda_status.set_xalign(0.0);
+    agenda_status.set_wrap(true);
     let agenda_scroll = gtk::ScrolledWindow::new();
     agenda_scroll.add_css_class("agenda-scroll");
     agenda_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
@@ -254,7 +268,7 @@ pub(super) fn build_time_page(
         label_for_start.set_text("");
     });
 
-    let page = TimePage {
+    let page = Rc::new(TimePage {
         root,
         clock,
         date,
@@ -265,82 +279,134 @@ pub(super) fn build_time_page(
         agenda_list,
         agenda_empty,
         agenda_status,
-        requested_month: Rc::new(Cell::new(None)),
-        rendered_agenda: Rc::new(RefCell::new(None)),
+        requested_month: Cell::new(None),
+        load_queued: Cell::new(false),
+        marked_month: Cell::new(None),
+        rendered_day: Cell::new(None),
         expanded_event: Rc::new(RefCell::new(None)),
         agenda_details: Rc::new(RefCell::new(BTreeMap::new())),
-        latest_spec: Rc::new(RefCell::new(spec.clone())),
+        clock_epoch: Cell::new(-1),
+        today: Cell::new(None),
+        timezone: RefCell::new(None),
+        agenda: RefCell::new(None),
+        agenda_error: RefCell::new(None),
         calendar_action,
         calendar_sender,
         timer_list,
         timer_empty,
-    };
+    });
 
     connect_time_calendar(&page);
-    let page_for_today = page.clone();
-    today.connect_clicked(move |_| reset_time_calendar(&page_for_today));
-    begin_calendar_load(&page);
+    let page_for_today = Rc::downgrade(&page);
+    today.connect_clicked(move |_| {
+        if let Some(page) = page_for_today.upgrade() {
+            reset_time_calendar(&page);
+        }
+    });
+    update_time_page(&page, spec);
     page
 }
 
-pub(super) fn connect_time_calendar(page: &TimePage) {
-    let page_for_day = page.clone();
-    page.calendar.connect_day_selected(move |calendar| {
-        // Clicking a greyed-out day from a neighbouring month switches month.
-        if page_for_day.requested_month.get() != Some(displayed_month(calendar)) {
-            begin_calendar_load(&page_for_day);
+fn connect_time_calendar(page: &Rc<TimePage>) {
+    let weak = Rc::downgrade(page);
+    page.calendar.connect_unmap(move |_| {
+        if let Some(page) = weak.upgrade() {
+            page.suspend();
         }
-        render_agenda(&page_for_day, &page_for_day.latest_spec.borrow());
     });
 
+    // A single navigation can map the page, reset the selected date, and
+    // change month. Resolve the final selection after these signals settle.
     macro_rules! connect_load {
         ($signal:ident) => {{
-            let page = page.clone();
-            page.calendar
-                .clone()
-                .$signal(move |_| begin_calendar_load(&page));
+            let weak = Rc::downgrade(page);
+            page.calendar.$signal(move |_| {
+                if let Some(page) = weak.upgrade() {
+                    queue_calendar_load(&page);
+                }
+            });
         }};
     }
+    connect_load!(connect_map);
+    connect_load!(connect_day_selected);
     connect_load!(connect_next_month);
     connect_load!(connect_prev_month);
     connect_load!(connect_next_year);
     connect_load!(connect_prev_year);
 }
 
-pub(super) fn begin_calendar_load(page: &TimePage) {
-    let (year, month) = displayed_month(&page.calendar);
-    page.requested_month.set(Some((year, month)));
-    set_day_event_levels(&page.calendar, &BTreeMap::new());
-    page.rendered_agenda.borrow_mut().take();
-    if let Some(sender) = &page.calendar_sender {
-        let _ = sender.send(CalendarMonthRequest { year, month });
+fn queue_calendar_load(page: &Rc<TimePage>) {
+    if !page.calendar.is_mapped() || page.load_queued.replace(true) {
+        return;
     }
-    // Render straight away: the store may already hold this month, and a
-    // remembered month arrives without another snapshot change.
-    let spec = page.latest_spec.borrow().clone();
-    update_calendar_marks(&page.calendar, spec.calendar_agenda.as_ref());
-    render_agenda(page, &spec);
+    let weak = Rc::downgrade(page);
+    glib::idle_add_local_once(move || {
+        let Some(page) = weak.upgrade() else { return };
+        page.load_queued.set(false);
+        if !page.calendar.is_mapped() {
+            return;
+        }
+        let (year, month) = displayed_month(&page.calendar);
+        let request = CalendarMonthRequest { year, month };
+        if let Some(sender) = &page.calendar_sender
+            && page.requested_month.replace(Some(request)) != Some(request)
+        {
+            let _ = sender.send(Some(request));
+        }
+        render_agenda(&page);
+    });
 }
 
-pub(super) fn reset_time_page(page: &TimePage) {
+pub(super) fn reset_time_page(page: &Rc<TimePage>) {
     page.calendar_tab.set_active(true);
     page.view_stack.set_visible_child_name("calendar");
     reset_time_calendar(page);
 }
 
-pub(super) fn reset_time_calendar(page: &TimePage) {
+fn reset_time_calendar(page: &Rc<TimePage>) {
     if let Ok(today) = glib::DateTime::now_local() {
         page.calendar.set_date(&today);
     }
-    begin_calendar_load(page);
+    queue_calendar_load(page);
 }
 
 pub(super) fn update_time_page(page: &TimePage, spec: &ControlCenterSpec) {
-    *page.latest_spec.borrow_mut() = spec.clone();
-    page.clock.set_label(&spec.clock);
-    page.date.set_label(&local_date_label(spec.clock_epoch));
-    update_calendar_marks(&page.calendar, spec.calendar_agenda.as_ref());
-    render_agenda(page, spec);
+    if page.clock.label().as_str() != spec.clock {
+        page.clock.set_label(&spec.clock);
+    }
+    let mut dirty = false;
+    if page.clock_epoch.replace(spec.clock_epoch) != spec.clock_epoch {
+        let local = glib::DateTime::from_unix_local(spec.clock_epoch)
+            .ok()
+            .filter(|_| spec.clock_epoch > 0)
+            .or_else(|| glib::DateTime::now_local().ok());
+        let zone = local.as_ref().map(|date| date.timezone().identifier());
+        if *page.timezone.borrow() != zone {
+            page.timezone.replace(zone);
+            page.marked_month.set(None);
+            page.rendered_day.set(None);
+            dirty = true;
+        }
+        let today = local.map(|date| (date.year(), date.month() as u32, date.day_of_month()));
+        if page.today.replace(today) != today {
+            page.date.set_label(&local_date_label(spec.clock_epoch));
+            dirty = true;
+        }
+    }
+    if *page.agenda.borrow() != spec.calendar_agenda {
+        page.agenda.replace(spec.calendar_agenda.clone());
+        page.marked_month.set(None);
+        page.rendered_day.set(None);
+        dirty = true;
+    }
+    if *page.agenda_error.borrow() != spec.calendar_agenda_error {
+        page.agenda_error
+            .replace(spec.calendar_agenda_error.clone());
+        dirty = true;
+    }
+    if dirty && page.calendar.is_mapped() {
+        render_agenda(page);
+    }
 }
 
 pub(super) fn local_date_label(epoch: i64) -> String {
@@ -379,15 +445,17 @@ pub(super) fn day_event_levels(
 ) -> BTreeMap<u32, u8> {
     (1..=31)
         .filter_map(|day| {
-            let events = events_for_local_day(events, year, month, day);
-            let timed = events.iter().filter(|event| !event.all_day).count();
-            let level = match timed {
-                0 if events.is_empty() => return None,
-                0 | 1 => 1,
-                2 => 2,
-                _ => 3,
-            };
-            Some((u32::try_from(day).unwrap_or_default(), level))
+            let bounds = local_day_bounds(year, month, day)?;
+            let mut timed = 0;
+            let mut busy = false;
+            for event in events.iter().filter(|event| overlaps_day(event, bounds)) {
+                busy = true;
+                timed += u8::from(!event.all_day);
+                if timed == 3 {
+                    break;
+                }
+            }
+            busy.then_some((day as u32, timed.max(1)))
         })
         .collect()
 }
@@ -451,61 +519,44 @@ pub(super) fn selected_day_heading(selected: (i32, u32, i32), today: (i32, u32, 
     }
 }
 
-pub(super) fn render_agenda(page: &TimePage, spec: &ControlCenterSpec) {
+fn render_agenda(page: &TimePage) {
     let (year, month) = displayed_month(&page.calendar);
     let day = page.calendar.day();
-    let today = glib::DateTime::from_unix_local(spec.clock_epoch)
-        .ok()
-        .filter(|_| spec.clock_epoch > 0)
-        .or_else(|| glib::DateTime::now_local().ok());
-    if let Some(today) = today {
-        let today = (
-            today.year(),
-            u32::try_from(today.month()).unwrap_or(1),
-            today.day_of_month(),
-        );
+    let selected = (year, month, day);
+    if let Some(today) = page.today.get() {
         page.agenda_title
-            .set_label(&selected_day_heading((year, month, day), today));
+            .set_label(&selected_day_heading(selected, today));
     }
 
-    let matching = spec
-        .calendar_agenda
+    let agenda = page.agenda.borrow();
+    let matching = agenda
         .as_ref()
         .filter(|agenda| agenda.year == year && agenda.month == month);
-    let events = matching
-        .map(|agenda| events_for_local_day(&agenda.events, year, month, day))
-        .unwrap_or_default();
-    let key = AgendaRenderKey {
-        year,
-        month,
-        day,
-        loaded: matching.is_some(),
-        events: events.clone(),
-        error: spec.calendar_agenda_error.clone(),
-    };
-    if page.rendered_agenda.borrow().as_ref() == Some(&key) {
+    if page.marked_month.replace(Some((year, month))) != Some((year, month)) {
+        update_calendar_marks(&page.calendar, matching);
+    }
+    let error = page.agenda_error.borrow();
+    let status = agenda_status(
+        page.calendar_sender.is_some(),
+        matching.is_some(),
+        error.as_deref(),
+    );
+    if let Some(label) = &status {
+        page.agenda_status.set_label(label);
+    }
+    page.agenda_status.set_visible(status.is_some());
+    if page.rendered_day.replace(Some(selected)) == Some(selected) {
         return;
     }
-    *page.rendered_agenda.borrow_mut() = Some(key);
     clear_box(&page.agenda_list);
     page.agenda_details.borrow_mut().clear();
     page.expanded_event.borrow_mut().take();
 
-    if matching.is_none() {
-        page.agenda_status
-            .set_label(if page.calendar_sender.is_none() {
-                "Calendar integration unavailable"
-            } else {
-                spec.calendar_agenda_error
-                    .as_deref()
-                    .unwrap_or("Loading calendar…")
-            });
-        page.agenda_status.set_visible(true);
-        page.agenda_empty.set_visible(false);
-        return;
-    }
-    page.agenda_status.set_visible(false);
-    page.agenda_empty.set_visible(events.is_empty());
+    let events = matching
+        .map(|agenda| events_for_local_day(&agenda.events, year, month, day))
+        .unwrap_or_default();
+    page.agenda_empty
+        .set_visible(matching.is_some() && events.is_empty());
     for event in events {
         page.agenda_list.append(&agenda_event_row(
             &event,
@@ -516,32 +567,53 @@ pub(super) fn render_agenda(page: &TimePage, spec: &ControlCenterSpec) {
     }
 }
 
+fn agenda_status(available: bool, loaded: bool, error: Option<&str>) -> Option<String> {
+    match (available, loaded, error) {
+        (false, _, _) => Some("Calendar integration unavailable".into()),
+        (_, true, Some(error)) => Some(format!("Showing cached events · {error}")),
+        (_, false, Some(error)) => Some(error.to_string()),
+        (_, false, None) => Some("Loading calendar…".into()),
+        (_, true, None) => None,
+    }
+}
+
+#[test]
+fn calendar_status_flags_a_failed_refresh_even_with_a_loaded_month() {
+    assert_eq!(agenda_status(true, true, None), None);
+    assert_eq!(
+        agenda_status(true, true, Some("offline")).as_deref(),
+        Some("Showing cached events · offline")
+    );
+    assert_eq!(
+        agenda_status(true, false, Some("Calendar agenda is stale")).as_deref(),
+        Some("Calendar agenda is stale")
+    );
+}
+
+fn local_day_bounds(year: i32, month: u32, day: i32) -> Option<(i64, i64)> {
+    let start =
+        glib::DateTime::from_local(year, i32::try_from(month).ok()?, day, 0, 0, 0.0).ok()?;
+    let end = start.add_days(1).ok()?;
+    Some((start.to_unix(), end.to_unix()))
+}
+
+fn overlaps_day(event: &CalendarAgendaEvent, (start, end): (i64, i64)) -> bool {
+    let event_end = event.end_epoch.max(event.start_epoch.saturating_add(1));
+    event.start_epoch < end && event_end > start
+}
+
 pub(super) fn events_for_local_day(
     events: &[CalendarAgendaEvent],
     year: i32,
     month: u32,
     day: i32,
 ) -> Vec<CalendarAgendaEvent> {
-    let Ok(start) =
-        glib::DateTime::from_local(year, i32::try_from(month).unwrap_or(1), day, 0, 0, 0.0)
-    else {
+    let Some(bounds) = local_day_bounds(year, month, day) else {
         return Vec::new();
     };
-    let Ok(end) = start.add_days(1) else {
-        return Vec::new();
-    };
-    let start_epoch = start.to_unix();
-    let end_epoch = end.to_unix();
     let mut matching = events
         .iter()
-        .filter(|event| {
-            let event_end = if event.end_epoch == event.start_epoch {
-                event.start_epoch.saturating_add(1)
-            } else {
-                event.end_epoch
-            };
-            event.start_epoch < end_epoch && event_end > start_epoch
-        })
+        .filter(|event| overlaps_day(event, bounds))
         .cloned()
         .collect::<Vec<_>>();
     matching.sort_by(|left, right| {
@@ -609,11 +681,9 @@ pub(super) fn agenda_event_row(
     open.connect_clicked(move |_| open_handle.send("open-calendar", ActionIntent::OpenCalendar));
     detail.append(&open);
     root.append(&detail);
-    details
-        .borrow_mut()
-        .insert(event.id.clone(), detail.clone());
+    let event_id = format!("{}:{}", event.id, event.start_epoch);
+    details.borrow_mut().insert(event_id.clone(), detail);
 
-    let event_id = event.id.clone();
     let expanded = expanded.clone();
     let details = details.clone();
     header.connect_clicked(move |_| {

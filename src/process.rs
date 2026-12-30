@@ -62,7 +62,17 @@ pub(crate) fn output(
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Output> {
-    if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+    output_until(command, timeout, || {
+        cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+    })
+}
+
+pub(crate) fn output_until(
+    command: &mut Command,
+    timeout: Duration,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<Output> {
+    if cancelled() {
         bail!("command cancelled");
     }
     let mut child = CommandChild(
@@ -84,7 +94,7 @@ pub(crate) fn output(
     let mut err = Vec::new();
     let mut status = None;
     loop {
-        if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        if cancelled() {
             bail!("command cancelled");
         }
         if Instant::now() >= deadline {
