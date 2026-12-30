@@ -1,3 +1,5 @@
+mod images;
+
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -13,12 +15,15 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
-use image::{ColorType, ImageFormat};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 use zbus::blocking::Connection;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::OwnedValue;
+
+use images::Attachment;
+pub use images::TransientImage;
+pub(crate) use images::decode_path;
 
 use crate::{
     Notification, NotificationAction, NotificationConfig, NotificationState, NotificationUrgency,
@@ -28,8 +33,8 @@ use crate::{
 const NOTIFICATION_PATH: &str = "/org/freedesktop/Notifications";
 const NOTIFICATION_NAME: &str = "org.freedesktop.Notifications";
 const STATE_VERSION: u8 = 1;
-const MAX_IMAGE_DIMENSION: i32 = 2_048;
-const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TRANSIENT_ITEMS: usize = 100;
+const MAX_TRANSIENT_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const DND_QUEUE_REPLAY_LIMIT: usize = 20;
 
 #[derive(Debug)]
@@ -38,6 +43,7 @@ pub enum NotificationCommand {
     Dismiss { id: u32 },
     Clear,
     SetDnd { enabled: bool },
+    ToggleDnd,
     SetHovered { id: u32, hovered: bool },
     MarkRead,
     Snapshot { reply: Sender<NotificationState> },
@@ -73,6 +79,12 @@ impl NotificationControl {
     pub fn set_dnd(&self, enabled: bool) -> Result<()> {
         self.sender
             .send(NotificationCommand::SetDnd { enabled })
+            .context("notification server is unavailable")
+    }
+
+    pub fn toggle_dnd(&self) -> Result<()> {
+        self.sender
+            .send(NotificationCommand::ToggleDnd)
             .context("notification server is unavailable")
     }
 
@@ -138,6 +150,9 @@ struct NotificationManager {
     state_path: PathBuf,
     cache_dir: PathBuf,
     persisted: PersistedState,
+    // These records never enter the serializable history or unread set.
+    transient: HashMap<u32, Notification>,
+    preview_ids: BTreeSet<u32>,
     active_ids: BTreeSet<u32>,
     visible_ids: VecDeque<u32>,
     waiting_ids: VecDeque<u32>,
@@ -148,8 +163,20 @@ struct NotificationManager {
 
 impl NotificationManager {
     fn load(config: NotificationConfig, now_epoch: i64) -> Result<Self> {
-        let state_path = notification_state_path()?;
-        let cache_dir = notification_cache_dir()?;
+        Self::with_paths(
+            config,
+            notification_state_path()?,
+            notification_cache_dir()?,
+            now_epoch,
+        )
+    }
+
+    fn with_paths(
+        config: NotificationConfig,
+        state_path: PathBuf,
+        cache_dir: PathBuf,
+        now_epoch: i64,
+    ) -> Result<Self> {
         ensure_private_dir(
             state_path
                 .parent()
@@ -159,6 +186,13 @@ impl NotificationManager {
         let persisted = match fs::read(&state_path) {
             Ok(bytes) => match serde_json::from_slice::<PersistedState>(&bytes) {
                 Ok(mut value) if value.version == STATE_VERSION => {
+                    // Older versions included ephemeral messages and their media.
+                    value.items.retain(|item| {
+                        if item.transient {
+                            remove_cached_image(&cache_dir, item.image_path.as_deref());
+                        }
+                        !item.transient
+                    });
                     for item in &mut value.items {
                         item.actionable = false;
                         item.expires_at = None;
@@ -183,6 +217,8 @@ impl NotificationManager {
             state_path,
             cache_dir,
             persisted,
+            transient: HashMap::new(),
+            preview_ids: BTreeSet::new(),
             active_ids: BTreeSet::new(),
             visible_ids: VecDeque::new(),
             waiting_ids: VecDeque::new(),
@@ -195,56 +231,63 @@ impl NotificationManager {
         Ok(manager)
     }
 
-    #[cfg(test)]
-    fn with_paths(
-        config: NotificationConfig,
-        state_path: PathBuf,
-        cache_dir: PathBuf,
-        now_epoch: i64,
-    ) -> Result<Self> {
-        ensure_private_dir(state_path.parent().context("state path has no parent")?)?;
-        ensure_private_dir(&cache_dir)?;
-        let mut manager = Self {
-            config,
-            state_path,
-            cache_dir,
-            persisted: PersistedState::default(),
-            active_ids: BTreeSet::new(),
-            visible_ids: VecDeque::new(),
-            waiting_ids: VecDeque::new(),
-            dnd_queue: VecDeque::new(),
-            timeout_seconds: HashMap::new(),
-            hovered_since: HashMap::new(),
-        };
-        manager.prune(now_epoch);
-        Ok(manager)
+    fn item(&self, id: u32) -> Option<&Notification> {
+        self.transient
+            .get(&id)
+            .or_else(|| self.persisted.items.iter().find(|item| item.id == id))
     }
 
-    fn notify(&mut self, request: NotificationRequest, now_epoch: i64) -> Result<(u32, bool)> {
-        self.prune(now_epoch);
+    fn item_mut(&mut self, id: u32) -> Option<&mut Notification> {
+        self.transient
+            .get_mut(&id)
+            .or_else(|| self.persisted.items.iter_mut().find(|item| item.id == id))
+    }
+
+    #[cfg(test)]
+    fn notify(&mut self, mut request: NotificationRequest, now_epoch: i64) -> Result<(u32, bool)> {
+        let attachment = Attachment::capture(&mut request.hints)?;
+        self.notify_with_attachment(request, attachment, now_epoch)
+    }
+
+    fn notify_with_attachment(
+        &mut self,
+        request: NotificationRequest,
+        attachment: Option<Attachment>,
+        now_epoch: i64,
+    ) -> Result<(u32, bool)> {
         let urgency = urgency_hint(&request.hints);
         let transient = bool_hint(&request.hints, "transient").unwrap_or(false);
         let resident = bool_hint(&request.hints, "resident").unwrap_or(false);
-        let id = if request.replaces_id != 0
-            && self
-                .persisted
-                .items
-                .iter()
-                .any(|item| item.id == request.replaces_id)
-        {
+        let replacing = request.replaces_id != 0 && self.item(request.replaces_id).is_some();
+        let id = if replacing {
             request.replaces_id
         } else {
             self.allocate_id()
         };
-        let replacing = self.persisted.items.iter().any(|item| item.id == id);
-        let previous_image = self
-            .persisted
-            .items
-            .iter()
-            .find(|item| item.id == id)
-            .and_then(|item| item.image_path.clone());
-        let image_path = self.resolve_image(id, &request.hints)?;
-        let image_changed = previous_image != image_path;
+        let was_durable = replacing && !self.transient.contains_key(&id);
+        let (image_path, transient_image) = if transient {
+            if !self.transient.contains_key(&id) && self.transient.len() >= MAX_TRANSIENT_ITEMS {
+                bail!("too many pending transient notifications");
+            }
+            let image = attachment.map(Attachment::into_transient).filter(|image| {
+                let retained = self
+                    .transient
+                    .values()
+                    .filter(|item| item.id != id)
+                    .filter_map(|item| item.transient_image.as_ref())
+                    .map(TransientImage::len)
+                    .sum::<usize>();
+                retained + image.len() <= MAX_TRANSIENT_IMAGE_BYTES
+            });
+            (None, image)
+        } else {
+            (
+                attachment
+                    .map(|image| image.store(&self.cache_dir, id))
+                    .transpose()?,
+                None,
+            )
+        };
         let timeout_seconds = expiration_seconds(request.expire_timeout, urgency, &self.config);
         let actions = parse_actions(&request.actions);
         let notification = Notification {
@@ -256,6 +299,7 @@ impl NotificationManager {
             actions,
             urgency,
             image_path,
+            transient_image,
             desktop_entry: string_hint(&request.hints, "desktop-entry"),
             progress: progress_hint(&request.hints),
             received_at: now_epoch,
@@ -266,24 +310,39 @@ impl NotificationManager {
             duplicate_count: 1,
         };
 
-        if replacing {
-            if let Some(existing) = self.persisted.items.iter_mut().find(|item| item.id == id) {
-                *existing = notification;
-            }
-        } else {
-            self.persisted.items.insert(0, notification);
-            self.persisted.unread_ids.insert(id);
+        self.transient.remove(&id);
+        let old_index = self.persisted.items.iter().position(|item| item.id == id);
+        if let Some(index) = old_index {
+            let previous = self.persisted.items.remove(index);
+            remove_cached_image(&self.cache_dir, previous.image_path.as_deref());
         }
-        if image_changed {
-            remove_cached_image(&self.cache_dir, previous_image.as_deref());
+        if transient {
+            self.persisted.unread_ids.remove(&id);
+            self.transient.insert(id, notification);
+        } else {
+            self.persisted
+                .items
+                .insert(old_index.unwrap_or(0), notification);
+            if !was_durable {
+                self.persisted.unread_ids.insert(id);
+            }
         }
         self.active_ids.insert(id);
         self.visible_ids.retain(|candidate| *candidate != id);
         self.waiting_ids.retain(|candidate| *candidate != id);
         self.dnd_queue.retain(|candidate| *candidate != id);
         self.timeout_seconds.insert(id, timeout_seconds);
-
+        self.preview_ids.remove(&id);
+        // Only ordinary server-timed history items can safely outlive their
+        // preview. A transient toast is the user's only way to interact.
+        if !transient && request.expire_timeout < 0 && timeout_seconds.is_some() {
+            self.preview_ids.insert(id);
+        }
         if self.persisted.dnd && urgency != NotificationUrgency::Critical {
+            self.hovered_since.remove(&id);
+            if transient {
+                self.start_expiration(id, now_epoch);
+            }
             self.dnd_queue.push_back(id);
             while self.dnd_queue.len() > usize::from(self.config.dnd_queue_limit) {
                 self.dnd_queue.pop_front();
@@ -291,8 +350,11 @@ impl NotificationManager {
         } else {
             self.show(id, now_epoch);
         }
-        self.collapse_history_duplicates();
-        self.persist()?;
+        if !transient || was_durable {
+            self.prune(now_epoch);
+            self.persist()?;
+        }
+        self.promote_waiting(now_epoch);
         Ok((id, !replacing))
     }
 
@@ -300,7 +362,7 @@ impl NotificationManager {
         loop {
             let id = self.persisted.next_id.max(1);
             self.persisted.next_id = id.wrapping_add(1).max(1);
-            if !self.persisted.items.iter().any(|item| item.id == id) {
+            if self.item(id).is_none() {
                 return id;
             }
         }
@@ -309,13 +371,11 @@ impl NotificationManager {
     fn show(&mut self, id: u32, now_epoch: i64) {
         if self.visible_ids.len() >= usize::from(self.config.visible_limit) {
             let is_critical = self
-                .persisted
-                .items
-                .iter()
-                .find(|item| item.id == id)
+                .item(id)
                 .is_some_and(|item| item.urgency == NotificationUrgency::Critical);
             if is_critical {
                 if let Some(displaced) = self.visible_ids.pop_back() {
+                    self.hovered_since.remove(&displaced);
                     self.pause_expiration(displaced);
                     self.waiting_ids.push_front(displaced);
                 }
@@ -335,13 +395,13 @@ impl NotificationManager {
             .copied()
             .flatten()
             .map(|seconds| now_epoch.saturating_add(seconds.max(1)));
-        if let Some(item) = self.persisted.items.iter_mut().find(|item| item.id == id) {
+        if let Some(item) = self.item_mut(id) {
             item.expires_at = expires_at;
         }
     }
 
     fn pause_expiration(&mut self, id: u32) {
-        if let Some(item) = self.persisted.items.iter_mut().find(|item| item.id == id) {
+        if let Some(item) = self.item_mut(id) {
             item.expires_at = None;
         }
     }
@@ -393,51 +453,47 @@ impl NotificationManager {
             return;
         };
         let paused_seconds = now_epoch.saturating_sub(started_at);
-        if let Some(item) = self.persisted.items.iter_mut().find(|item| item.id == id) {
+        if let Some(item) = self.item_mut(id) {
             item.expires_at = item
                 .expires_at
                 .map(|expires| expires.saturating_add(paused_seconds));
         }
     }
 
-    fn dismiss(&mut self, id: u32) -> Result<bool> {
-        let was_active = self.active_ids.remove(&id);
+    fn deactivate(&mut self, id: u32) -> bool {
         self.visible_ids.retain(|candidate| *candidate != id);
         self.waiting_ids.retain(|candidate| *candidate != id);
         self.dnd_queue.retain(|candidate| *candidate != id);
         self.timeout_seconds.remove(&id);
         self.hovered_since.remove(&id);
-        self.persisted.unread_ids.remove(&id);
-        let removed =
-            if let Some(index) = self.persisted.items.iter().position(|item| item.id == id) {
-                let item = self.persisted.items.remove(index);
-                remove_cached_image(&self.cache_dir, item.image_path.as_deref());
-                true
-            } else {
-                false
-            };
-        if removed {
-            self.promote_waiting(current_epoch());
+        self.preview_ids.remove(&id);
+        self.transient.remove(&id);
+        self.active_ids.remove(&id)
+    }
+
+    fn dismiss(&mut self, id: u32) -> Result<bool> {
+        let was_active = self.deactivate(id);
+        self.promote_waiting(current_epoch());
+        if let Some(index) = self.persisted.items.iter().position(|item| item.id == id) {
+            let item = self.persisted.items.remove(index);
+            self.persisted.unread_ids.remove(&id);
+            remove_cached_image(&self.cache_dir, item.image_path.as_deref());
+            self.collapse_history_duplicates();
             self.persist()?;
         }
         Ok(was_active)
     }
 
     fn close_active(&mut self, id: u32) -> Result<bool> {
-        if !self.active_ids.remove(&id) {
+        if !self.deactivate(id) {
             return Ok(false);
         }
-        self.visible_ids.retain(|candidate| *candidate != id);
-        self.waiting_ids.retain(|candidate| *candidate != id);
-        self.dnd_queue.retain(|candidate| *candidate != id);
-        self.timeout_seconds.remove(&id);
-        self.hovered_since.remove(&id);
-        if let Some(item) = self.persisted.items.iter_mut().find(|item| item.id == id) {
+        self.promote_waiting(current_epoch());
+        if let Some(item) = self.item_mut(id) {
             item.actionable = false;
             item.expires_at = None;
+            self.persist()?;
         }
-        self.promote_waiting(current_epoch());
-        self.persist()?;
         Ok(true)
     }
 
@@ -449,6 +505,8 @@ impl NotificationManager {
         self.persisted.items.clear();
         self.persisted.unread_ids.clear();
         self.active_ids.clear();
+        self.transient.clear();
+        self.preview_ids.clear();
         self.visible_ids.clear();
         self.waiting_ids.clear();
         self.dnd_queue.clear();
@@ -463,25 +521,51 @@ impl NotificationManager {
             .persisted
             .items
             .iter()
+            .chain(self.transient.values())
             .filter(|item| {
-                self.active_ids.contains(&item.id)
-                    && !self.hovered_since.contains_key(&item.id)
+                !self.hovered_since.contains_key(&item.id)
                     && item.expires_at.is_some_and(|expires| expires <= now_epoch)
             })
             .map(|item| item.id)
             .collect::<Vec<_>>();
-        for id in &expired {
-            self.close_active(*id)?;
+        let mut history_changed = false;
+        for &id in &expired {
+            self.deactivate(id);
+            if let Some(item) = self.item_mut(id) {
+                item.actionable = false;
+                item.expires_at = None;
+                history_changed = true;
+            }
+        }
+        // Derive the preview from the action deadline so pausing on hover
+        // and promoting waiting toasts adjust both clocks together.
+        let preview = i64::try_from(self.config.preview_seconds).unwrap_or(i64::MAX);
+        self.visible_ids.retain(|id| {
+            if !self.preview_ids.contains(id) || self.hovered_since.contains_key(id) {
+                return true;
+            }
+            let expires = self
+                .persisted
+                .items
+                .iter()
+                .find(|item| item.id == *id)
+                .and_then(|item| item.expires_at);
+            let timeout = self.timeout_seconds.get(id).copied().flatten();
+            !expires.zip(timeout).is_some_and(|(expires, seconds)| {
+                expires.saturating_sub(seconds).saturating_add(preview) <= now_epoch
+            })
+        });
+        self.promote_waiting(now_epoch);
+        if history_changed {
+            self.persist()?;
         }
         Ok(expired)
     }
 
     fn invoke(&mut self, id: u32, action_key: &str) -> Result<bool> {
         let item = self
-            .persisted
-            .items
-            .iter()
-            .find(|item| item.id == id && item.actionable)
+            .item(id)
+            .filter(|item| item.actionable)
             .context("notification is no longer actionable")?;
         let valid =
             action_key == "default" || item.actions.iter().any(|action| action.key == action_key);
@@ -494,133 +578,28 @@ impl NotificationManager {
     fn snapshot(&self) -> NotificationState {
         NotificationState {
             items: self.persisted.items.clone(),
-            visible_ids: self.visible_ids.iter().copied().collect(),
+            visible_ids: self
+                .visible_ids
+                .iter()
+                .filter(|id| !self.transient.contains_key(id))
+                .copied()
+                .collect(),
             unread_count: u16::try_from(self.persisted.unread_ids.len()).unwrap_or(u16::MAX),
             dnd: self.persisted.dnd,
         }
     }
 
-    fn resolve_image(
-        &self,
-        id: u32,
-        hints: &HashMap<String, OwnedValue>,
-    ) -> Result<Option<PathBuf>> {
-        for key in ["image-data", "image_data", "icon_data"] {
-            let Some(value) = hints.get(key) else {
-                continue;
-            };
-            let tuple =
-                <(i32, i32, i32, bool, i32, i32, Vec<u8>) as TryFrom<OwnedValue>>::try_from(
-                    value.clone(),
-                )
-                .map_err(|error| anyhow!("invalid {key} hint: {error}"))?;
-            return self.cache_raw_image(id, tuple).map(Some);
+    fn ui_snapshot(&self) -> NotificationState {
+        let mut state = self.snapshot();
+        if !self.transient.is_empty() {
+            state.visible_ids = self.visible_ids.iter().copied().collect();
+            state.items.extend(
+                self.visible_ids
+                    .iter()
+                    .filter_map(|id| self.transient.get(id).cloned()),
+            );
         }
-        for key in ["image-path", "image_path"] {
-            if let Some(path) = string_hint(hints, key).and_then(local_path) {
-                return self.cache_external_image(id, &path);
-            }
-        }
-        Ok(None)
-    }
-
-    fn cache_external_image(&self, id: u32, source: &Path) -> Result<Option<PathBuf>> {
-        let metadata = match fs::metadata(source) {
-            Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error).context("failed to inspect notification image"),
-        };
-        if metadata.len() > u64::try_from(MAX_IMAGE_BYTES)? {
-            bail!("notification image exceeds the supported byte limit");
-        }
-
-        let image = image::ImageReader::open(source)
-            .context("failed to open notification image")?
-            .with_guessed_format()
-            .context("failed to detect notification image format")?
-            .decode()
-            .context("failed to decode notification image")?;
-        if image.width() > u32::try_from(MAX_IMAGE_DIMENSION)?
-            || image.height() > u32::try_from(MAX_IMAGE_DIMENSION)?
-        {
-            bail!("notification image exceeds the supported dimensions");
-        }
-
-        let path = self.cache_dir.join(format!("notification-{id}.png"));
-        let temporary = self.cache_dir.join(format!("notification-{id}.png.tmp"));
-        image
-            .save_with_format(&temporary, ImageFormat::Png)
-            .context("failed to encode notification image")?;
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-        if let Err(error) = fs::rename(&temporary, &path) {
-            let _ = fs::remove_file(&temporary);
-            return Err(error).context("failed to publish notification image");
-        }
-        Ok(Some(path))
-    }
-
-    fn cache_raw_image(
-        &self,
-        id: u32,
-        (width, height, rowstride, has_alpha, bits, channels, bytes): (
-            i32,
-            i32,
-            i32,
-            bool,
-            i32,
-            i32,
-            Vec<u8>,
-        ),
-    ) -> Result<PathBuf> {
-        if !(1..=MAX_IMAGE_DIMENSION).contains(&width)
-            || !(1..=MAX_IMAGE_DIMENSION).contains(&height)
-            || bits != 8
-            || !matches!((has_alpha, channels), (false, 3) | (true, 4))
-            || bytes.len() > MAX_IMAGE_BYTES
-        {
-            bail!("raw notification image exceeds supported dimensions or format");
-        }
-        let packed_stride = width
-            .checked_mul(channels)
-            .context("notification image stride overflow")?;
-        if rowstride < packed_stride {
-            bail!("raw notification image rowstride is too small");
-        }
-        let required = usize::try_from(
-            rowstride
-                .checked_mul(height)
-                .context("notification image length overflow")?,
-        )?;
-        if bytes.len() < required {
-            bail!("raw notification image data is truncated");
-        }
-        let mut packed =
-            Vec::with_capacity(usize::try_from(width * height * channels).unwrap_or_default());
-        let packed_stride = usize::try_from(packed_stride)?;
-        let rowstride = usize::try_from(rowstride)?;
-        for row in 0..usize::try_from(height)? {
-            let start = row * rowstride;
-            packed.extend_from_slice(&bytes[start..start + packed_stride]);
-        }
-        let path = self.cache_dir.join(format!("{id}.png"));
-        image::save_buffer_with_format(
-            &path,
-            &packed,
-            u32::try_from(width)?,
-            u32::try_from(height)?,
-            if has_alpha {
-                ColorType::Rgba8
-            } else {
-                ColorType::Rgb8
-            },
-            ImageFormat::Png,
-        )
-        .context("failed to cache notification image")?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        Ok(path)
+        state
     }
 
     fn collapse_history_duplicates(&mut self) {
@@ -658,19 +637,22 @@ impl NotificationManager {
                 removed_images.push(item.image_path);
             }
         }
-        let kept = self
+        let mut kept = self
             .persisted
             .items
             .iter()
             .map(|item| item.id)
             .collect::<BTreeSet<_>>();
         self.persisted.unread_ids.retain(|id| kept.contains(id));
+        kept.extend(self.transient.keys().copied());
         self.active_ids.retain(|id| kept.contains(id));
+        self.preview_ids.retain(|id| kept.contains(id));
         self.visible_ids.retain(|id| kept.contains(id));
         self.waiting_ids.retain(|id| kept.contains(id));
         self.dnd_queue.retain(|id| kept.contains(id));
         self.timeout_seconds.retain(|id, _| kept.contains(id));
         self.hovered_since.retain(|id, _| kept.contains(id));
+        self.collapse_history_duplicates();
         for path in removed_images.into_iter().flatten() {
             remove_cached_image(&self.cache_dir, Some(&path));
         }
@@ -737,7 +719,7 @@ impl NotificationInterface {
         hints: HashMap<String, OwnedValue>,
         expire_timeout: i32,
     ) -> zbus::fdo::Result<u32> {
-        let request = NotificationRequest {
+        let mut request = NotificationRequest {
             app_name,
             replaces_id,
             app_icon,
@@ -747,6 +729,9 @@ impl NotificationInterface {
             hints,
             expire_timeout,
         };
+        // Do source I/O and raw pixel packing before locking the history.
+        let attachment = Attachment::capture(&mut request.hints)
+            .map_err(|error| zbus::fdo::Error::InvalidArgs(error.to_string()))?;
         let now_epoch = current_epoch();
         let sound = sound_request(&request.hints);
         let suppress_sound = bool_hint(&request.hints, "suppress-sound").unwrap_or(false);
@@ -759,7 +744,7 @@ impl NotificationInterface {
             && !suppress_sound
             && (!manager.persisted.dnd || urgency == NotificationUrgency::Critical);
         let (id, is_new) = manager
-            .notify(request, now_epoch)
+            .notify_with_attachment(request, attachment, now_epoch)
             .map_err(|error| zbus::fdo::Error::InvalidArgs(error.to_string()))?;
         publish(&self.state_sender, &manager);
         drop(manager);
@@ -898,8 +883,12 @@ fn run_notification_server(
         }
         let expired = {
             let mut manager = manager.lock().map_err(|_| anyhow!("state is poisoned"))?;
+            if manager.active_ids.is_empty() {
+                continue;
+            }
+            let visible = manager.visible_ids.clone();
             let expired = manager.expired(current_epoch())?;
-            if !expired.is_empty() {
+            if !expired.is_empty() || manager.visible_ids != visible {
                 publish(&state_sender, &manager);
             }
             expired
@@ -951,8 +940,12 @@ fn handle_command(
                 emit_closed(connection, id, 2)?;
             }
         }
-        NotificationCommand::SetDnd { enabled } => {
+        NotificationCommand::SetDnd { .. } | NotificationCommand::ToggleDnd => {
             let mut manager = manager.lock().map_err(|_| anyhow!("state is poisoned"))?;
+            let enabled = match command {
+                NotificationCommand::SetDnd { enabled } => enabled,
+                _ => !manager.persisted.dnd,
+            };
             manager.set_dnd(enabled, current_epoch())?;
             publish(state_sender, &manager);
         }
@@ -999,7 +992,7 @@ fn emit_action(connection: &Connection, id: u32, action_key: &str) -> Result<()>
 
 fn publish(sender: &Sender<StateUpdate>, manager: &NotificationManager) {
     let _ = sender.send(StateUpdate::System(SystemUpdate::Notifications(
-        manager.snapshot(),
+        manager.ui_snapshot(),
     )));
 }
 
@@ -1199,6 +1192,8 @@ fn current_epoch() -> i64 {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
+    use image::{ColorType, ImageFormat};
+
     use super::*;
 
     fn manager(now: i64) -> (tempfile::TempDir, NotificationManager) {
@@ -1236,6 +1231,225 @@ mod tests {
             ImageFormat::Png,
         )
         .unwrap();
+    }
+
+    fn image_request(source: &Path) -> NotificationRequest {
+        let mut item = request("Image");
+        item.hints.insert(
+            "image-path".to_string(),
+            OwnedValue::try_from(zbus::zvariant::Value::from(
+                source.to_string_lossy().to_string(),
+            ))
+            .unwrap(),
+        );
+        item
+    }
+
+    fn transient(mut item: NotificationRequest) -> NotificationRequest {
+        item.hints
+            .insert("transient".into(), OwnedValue::from(true));
+        item
+    }
+
+    #[test]
+    fn transient_images_and_text_live_only_in_active_toasts() {
+        let (directory, mut manager) = manager(1_000);
+        let source = directory.path().join("source.png");
+        write_test_image(&source);
+        manager.notify(request("Durable"), 1_000).unwrap();
+        let initial = fs::read(&manager.state_path).unwrap();
+        let mut item = transient(image_request(&source));
+        item.body = "Ephemeral body".into();
+        item.expire_timeout = 1500;
+        let (id, _) = manager.notify(item, 1_000).unwrap();
+        let ui = manager.ui_snapshot();
+        assert!(ui.visible_ids.contains(&id));
+        let toast = ui.items.iter().find(|item| item.id == id).unwrap();
+        assert!(toast.image_path.is_none());
+        assert_eq!(
+            toast
+                .transient_image
+                .as_ref()
+                .unwrap()
+                .decode()
+                .unwrap()
+                .width(),
+            1
+        );
+        assert!(manager.invoke(id, "default").unwrap());
+        assert!(!manager.snapshot().visible_ids.contains(&id));
+        assert_eq!(manager.snapshot().items.len(), 1);
+        assert_eq!(manager.snapshot().unread_count, 1);
+        assert_eq!(fs::read(&manager.state_path).unwrap(), initial);
+        assert_eq!(fs::read_dir(&manager.cache_dir).unwrap().count(), 0);
+
+        assert_eq!(manager.expired(1_002).unwrap(), vec![id]);
+        assert!(manager.item(id).is_none());
+        assert_eq!(fs::read(&manager.state_path).unwrap(), initial);
+        let restarted = NotificationManager::with_paths(
+            manager.config,
+            manager.state_path,
+            manager.cache_dir,
+            1_003,
+        )
+        .unwrap();
+        assert_eq!(restarted.snapshot().unread_count, 1);
+        assert_eq!(restarted.snapshot().items[0].summary, "Durable");
+        assert!(restarted.transient.is_empty());
+    }
+
+    #[test]
+    fn dnd_and_dismissal_leave_no_transient_entry() {
+        let (_directory, mut manager) = manager(1_000);
+        manager.set_dnd(true, 1_000).unwrap();
+        let (first, _) = manager.notify(transient(request("First")), 1_000).unwrap();
+        let (second, _) = manager.notify(transient(request("Second")), 1_002).unwrap();
+        assert!(manager.ui_snapshot().items.is_empty());
+        assert_eq!(manager.expired(1_030).unwrap(), vec![first]);
+        manager.set_dnd(false, 1_031).unwrap();
+        assert_eq!(manager.ui_snapshot().visible_ids, vec![second]);
+        assert!(manager.dismiss(second).unwrap());
+        assert!(manager.transient.is_empty());
+        assert!(manager.dnd_queue.is_empty());
+        assert_eq!(manager.snapshot(), NotificationState::default());
+        let state = fs::read_to_string(&manager.state_path).unwrap();
+        assert!(!state.contains("First") && !state.contains("Second"));
+    }
+
+    #[test]
+    fn replacement_can_cross_the_transient_boundary_without_stale_media() {
+        let (directory, mut manager) = manager(1_000);
+        let source = directory.path().join("source.png");
+        write_test_image(&source);
+        let (id, _) = manager.notify(image_request(&source), 1_000).unwrap();
+        let first = manager.item(id).unwrap().image_path.clone().unwrap();
+        let mut replacement = image_request(&source);
+        replacement.replaces_id = id;
+        assert_eq!(
+            manager.notify(replacement.clone(), 1_000).unwrap(),
+            (id, false)
+        );
+        let second = manager.item(id).unwrap().image_path.clone().unwrap();
+        assert_ne!(first, second);
+        assert!(!first.exists());
+        assert!(second.is_file());
+
+        let mut popup = transient(replacement.clone());
+        popup.summary = "Temporary".into();
+        assert_eq!(manager.notify(popup, 1_001).unwrap(), (id, false));
+        assert!(!second.exists());
+        assert_eq!(manager.snapshot(), NotificationState::default());
+        assert!(
+            !fs::read_to_string(&manager.state_path)
+                .unwrap()
+                .contains("Temporary")
+        );
+        assert!(manager.item(id).unwrap().transient_image.is_some());
+        assert_eq!(manager.notify(replacement, 1_002).unwrap(), (id, false));
+        assert!(manager.transient.is_empty());
+        assert_eq!(manager.snapshot().unread_count, 1);
+        assert_eq!(manager.snapshot().visible_ids, vec![id]);
+        assert_eq!(fs::read_dir(&manager.cache_dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn legacy_state_purges_transient_media_and_rebuilds_history_runs() {
+        let (directory, mut manager) = manager(1_000);
+        let source = directory.path().join("source.png");
+        write_test_image(&source);
+        manager.notify(image_request(&source), 1_000).unwrap();
+        manager.notify(image_request(&source), 1_000).unwrap();
+        let removed = manager.persisted.items[0].image_path.clone().unwrap();
+        let retained = manager.persisted.items[1].image_path.clone().unwrap();
+        manager.persisted.items[0].transient = true;
+        manager.persisted.items[0].body = "Legacy private content".into();
+        manager.persist().unwrap();
+        let restarted = NotificationManager::with_paths(
+            manager.config,
+            manager.state_path,
+            manager.cache_dir,
+            1_003,
+        )
+        .unwrap();
+        assert_eq!(restarted.snapshot().unread_count, 1);
+        assert_eq!(restarted.snapshot().items.len(), 1);
+        assert_eq!(restarted.snapshot().items[0].duplicate_count, 1);
+        assert!(!removed.exists());
+        assert!(retained.exists());
+        assert!(
+            !fs::read_to_string(restarted.state_path)
+                .unwrap()
+                .contains("Legacy private content")
+        );
+    }
+
+    #[test]
+    fn duplicate_representative_is_rebuilt_after_dismissal_and_pruning() {
+        let (_directory, mut manager) = manager(1_000);
+        manager.set_dnd(true, 1_000).unwrap();
+        let (first, _) = manager.notify(request("Same"), 1_000).unwrap();
+        let (second, _) = manager.notify(request("Same"), 1_001).unwrap();
+        assert_eq!(manager.snapshot().items[0].duplicate_count, 2);
+        manager.dismiss(second).unwrap();
+        let snapshot = manager.snapshot();
+        assert_eq!(snapshot.unread_count, 1);
+        assert_eq!(snapshot.items[0].id, first);
+        assert_eq!(snapshot.items[0].duplicate_count, 1);
+        assert_eq!(manager.dnd_queue, VecDeque::from([first]));
+        let saved: PersistedState =
+            serde_json::from_slice(&fs::read(&manager.state_path).unwrap()).unwrap();
+        assert_eq!(saved.items, snapshot.items);
+
+        manager.config.history_limit = 2;
+        manager.notify(request("Same"), 1_002).unwrap();
+        manager.notify(request("Same"), 1_003).unwrap();
+        assert_eq!(manager.snapshot().items[0].duplicate_count, 2);
+        assert_eq!(manager.snapshot().unread_count, 2);
+        assert!(manager.item(first).is_none());
+    }
+
+    #[test]
+    fn default_preview_hides_without_expiring_actions_and_promotes_waiting() {
+        let (_directory, mut manager) = manager(1_000);
+        manager.config.visible_limit = 1;
+        manager.config.preview_seconds = 3;
+        let (first, _) = manager.notify(request("First"), 1_000).unwrap();
+        let (second, _) = manager.notify(request("Second"), 1_001).unwrap();
+        manager.set_hovered(first, true, 1_002);
+        assert!(manager.expired(1_010).unwrap().is_empty());
+        assert_eq!(manager.snapshot().visible_ids, vec![first]);
+        manager.set_hovered(first, false, 1_011);
+        assert!(manager.expired(1_012).unwrap().is_empty());
+        assert_eq!(manager.snapshot().visible_ids, vec![second]);
+        assert!(manager.invoke(first, "default").unwrap());
+        assert_eq!(manager.item(second).unwrap().expires_at, Some(1_042));
+        assert_eq!(manager.expired(1_039).unwrap(), vec![first]);
+        assert!(manager.invoke(first, "default").is_err());
+    }
+
+    #[test]
+    fn preview_preserves_client_timeouts_and_sticky_and_transient_toasts() {
+        let (_directory, mut manager) = manager(1_000);
+        manager.config.visible_limit = 4;
+        manager.config.preview_seconds = 1;
+        let mut explicit = request("App duration");
+        explicit.expire_timeout = 5_000;
+        let id = manager.notify(explicit, 1_000).unwrap().0;
+        let mut sticky = request("Sticky");
+        sticky.expire_timeout = 0;
+        manager.notify(sticky, 1_000).unwrap();
+        let mut critical = request("Critical");
+        critical
+            .hints
+            .insert("urgency".into(), OwnedValue::from(2_u8));
+        manager.notify(critical, 1_000).unwrap();
+        manager
+            .notify(transient(request("Transient")), 1_000)
+            .unwrap();
+        assert!(manager.expired(1_004).unwrap().is_empty());
+        assert_eq!(manager.ui_snapshot().visible_ids.len(), 4);
+        assert_eq!(manager.expired(1_005).unwrap(), vec![id]);
+        assert_eq!(manager.ui_snapshot().visible_ids.len(), 3);
     }
 
     #[test]

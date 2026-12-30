@@ -187,6 +187,8 @@ pub struct Notification {
     pub actions: Vec<NotificationAction>,
     pub urgency: NotificationUrgency,
     pub image_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub transient_image: Option<crate::notifications::TransientImage>,
     pub desktop_entry: Option<String>,
     pub progress: Option<u8>,
     pub received_at: i64,

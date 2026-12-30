@@ -1,5 +1,6 @@
 mod audio;
 mod connectivity;
+mod notification_images;
 mod power;
 mod storage;
 mod time;
@@ -2149,7 +2150,11 @@ impl ControlCenterView {
 
     fn update_notifications(&self, state: &NotificationState) {
         let mut rows = self.notification_rows.borrow_mut();
-        let visible = state.items.iter().filter(|item| item.duplicate_count > 0);
+        let now_epoch = current_epoch_seconds();
+        let visible = state
+            .items
+            .iter()
+            .filter(|item| !item.transient && item.duplicate_count > 0);
         let ids: BTreeSet<_> = visible.clone().map(|item| item.id).collect();
         rows.retain(|id, (_, card)| {
             let keep = ids.contains(id);
@@ -2170,6 +2175,10 @@ impl ControlCenterView {
                     .insert_child_after(&card.widget, Some(&previous));
                 (item.clone(), card)
             });
+            // Changes to the action timeout alone (including hover pauses)
+            // don't change the visible card or require another thumbnail.
+            old.expires_at = item.expires_at;
+            old.received_at = item.received_at;
             if old != item {
                 card.update(
                     item,
@@ -2178,6 +2187,7 @@ impl ControlCenterView {
                 );
                 *old = item.clone();
             }
+            card.refresh_age(item.received_at, now_epoch);
             if card.widget.prev_sibling().as_ref() != Some(&previous) {
                 self.notification_list
                     .reorder_child_after(&card.widget, Some(&previous));
@@ -2444,6 +2454,16 @@ pub(super) struct NotificationRow {
     pub(super) widget: gtk::Box,
     overlay: gtk::Overlay,
     dismiss_size: gtk::SizeGroup,
+    image_task: RefCell<Option<glib::JoinHandle<()>>>,
+    age: RefCell<Option<gtk::Label>>,
+}
+
+impl Drop for NotificationRow {
+    fn drop(&mut self) {
+        if let Some(task) = self.image_task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl NotificationRow {
@@ -2492,9 +2512,20 @@ impl NotificationRow {
             widget: row,
             overlay,
             dismiss_size,
+            image_task: RefCell::default(),
+            age: RefCell::default(),
         };
         card.update(notification, control, presentation);
         card
+    }
+
+    fn refresh_age(&self, received_at: i64, now_epoch: i64) {
+        if let Some(age) = self.age.borrow().as_ref() {
+            let text = notification_age_label(received_at, now_epoch);
+            if age.label() != text {
+                age.set_label(&text);
+            }
+        }
     }
 
     pub(super) fn update(
@@ -2504,19 +2535,10 @@ impl NotificationRow {
         presentation: NotificationPresentation,
     ) {
         let compact = matches!(presentation, NotificationPresentation::Toast { .. });
-        let attachment = notification_attachment(notification, presentation);
-        let has_avatar = attachment
-            .as_ref()
-            .is_some_and(|attachment| attachment.kind == NotificationImagePresentation::Avatar);
-        let has_media = attachment.as_ref().is_some_and(|attachment| {
-            matches!(
-                attachment.kind,
-                NotificationImagePresentation::WideMedia
-                    | NotificationImagePresentation::PortraitMedia
-            )
-        });
-        let expanded = has_media
-            || notification.progress.is_some()
+        if let Some(task) = self.image_task.take() {
+            task.abort();
+        }
+        let expanded = notification.progress.is_some()
             || (notification.actionable && !notification.actions.is_empty());
 
         let row = &self.widget;
@@ -2540,9 +2562,6 @@ impl NotificationRow {
         if expanded {
             row.add_css_class("notification-expanded");
         }
-        if has_media {
-            row.add_css_class("has-media");
-        }
         if notification.progress.is_some() {
             row.add_css_class("has-progress");
         }
@@ -2560,11 +2579,9 @@ impl NotificationRow {
         copy.set_hexpand(true);
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        if !has_avatar {
-            let icon = notification_icon(notification);
-            icon.set_pixel_size(if compact { 22 } else { 28 });
-            header.append(&icon);
-        }
+        let icon = notification_icon(notification);
+        icon.set_pixel_size(if compact { 22 } else { 28 });
+        header.append(&icon);
         let app = gtk::Label::new(Some(&notification.app_name));
         app.add_css_class("notification-app");
         app.set_xalign(0.0);
@@ -2587,6 +2604,7 @@ impl NotificationRow {
             )));
             age.add_css_class("notification-age");
             header.append(&age);
+            self.age.replace(Some(age));
         }
         // Reserve the overlay button's space in the header. Its widget stays mounted
         // across replacements so GTK can deliver the release to the original press.
@@ -2604,7 +2622,7 @@ impl NotificationRow {
         summary.set_ellipsize(gtk::pango::EllipsizeMode::End);
         copy.append(&summary);
 
-        if !notification.body.is_empty() {
+        let body_label = if !notification.body.is_empty() {
             let body = gtk::Label::new(None);
             body.add_css_class("notification-body");
             body.set_xalign(0.0);
@@ -2633,40 +2651,13 @@ impl NotificationRow {
                 body.set_label(&notification.body);
             }
             copy.append(&body);
-        }
+            Some(body)
+        } else {
+            None
+        };
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 7);
-        if has_avatar {
-            let main = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-            main.add_css_class("notification-main");
-            let avatar_frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            avatar_frame.add_css_class("notification-avatar-frame");
-            avatar_frame.set_halign(gtk::Align::Start);
-            avatar_frame.set_valign(gtk::Align::Start);
-            avatar_frame.set_overflow(gtk::Overflow::Hidden);
-            let avatar_size = if compact { 40 } else { 48 };
-            avatar_frame.set_size_request(avatar_size, avatar_size);
-            if let Some(attachment) = attachment.as_ref() {
-                attachment.picture.add_css_class("notification-avatar");
-                avatar_frame.append(&attachment.picture);
-            }
-            main.append(&avatar_frame);
-            main.append(&copy);
-            content.append(&main);
-        } else {
-            content.append(&copy);
-        }
-
-        if let Some(attachment) = attachment.filter(|attachment| {
-            matches!(
-                attachment.kind,
-                NotificationImagePresentation::WideMedia
-                    | NotificationImagePresentation::PortraitMedia
-            )
-        }) {
-            attachment.picture.add_css_class("notification-image");
-            content.append(&attachment.picture);
-        }
+        content.append(&copy);
         if let Some(progress) = notification.progress {
             let progress_bar = gtk::ProgressBar::new();
             progress_bar.set_fraction(f64::from(progress) / 100.0);
@@ -2701,6 +2692,39 @@ impl NotificationRow {
             content.append(&actions);
         }
         self.overlay.set_child(Some(&content));
+
+        // The text and actions are already usable while the worker is busy.
+        // Each replacement cancels the previous task, including its callback.
+        let row = self.widget.clone();
+        let task = notification_images::load(notification, presentation, move |kind, picture| {
+            if kind == NotificationImagePresentation::Avatar {
+                let main = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+                main.add_css_class("notification-main");
+                let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                frame.add_css_class("notification-avatar-frame");
+                frame.set_halign(gtk::Align::Start);
+                frame.set_valign(gtk::Align::Start);
+                frame.set_overflow(gtk::Overflow::Hidden);
+                let size = if compact { 40 } else { 48 };
+                frame.set_size_request(size, size);
+                picture.add_css_class("notification-avatar");
+                frame.append(&picture);
+                header.remove(&icon);
+                content.remove(&copy);
+                main.append(&frame);
+                main.append(&copy);
+                content.prepend(&main);
+            } else {
+                row.add_css_class("has-media");
+                row.add_css_class("notification-expanded");
+                if compact && let Some(body) = body_label {
+                    body.set_lines(3);
+                }
+                picture.add_css_class("notification-image");
+                content.insert_child_after(&picture, Some(&copy));
+            }
+        });
+        self.image_task.replace(task);
     }
 }
 
@@ -2709,57 +2733,6 @@ enum NotificationImagePresentation {
     Avatar,
     WideMedia,
     PortraitMedia,
-}
-
-struct NotificationAttachment {
-    picture: gtk::Picture,
-    kind: NotificationImagePresentation,
-}
-
-fn notification_attachment(
-    notification: &Notification,
-    presentation: NotificationPresentation,
-) -> Option<NotificationAttachment> {
-    let path = notification
-        .image_path
-        .as_ref()
-        .filter(|path| path.is_file())?;
-    let image = image::open(path).ok()?;
-    let kind = notification_image_presentation(
-        i32::try_from(image.width()).ok()?,
-        i32::try_from(image.height()).ok()?,
-    );
-    if matches!(presentation, NotificationPresentation::Toast { .. })
-        && kind == NotificationImagePresentation::PortraitMedia
-    {
-        return None;
-    }
-    let (width, height, cover) = match (presentation, kind) {
-        (NotificationPresentation::Toast { .. }, NotificationImagePresentation::Avatar) => {
-            (40, 40, true)
-        }
-        (NotificationPresentation::Inbox, NotificationImagePresentation::Avatar) => (48, 48, true),
-        (
-            NotificationPresentation::Toast { stack_width },
-            NotificationImagePresentation::WideMedia,
-        ) => {
-            let media_width = stack_width.saturating_sub(28).max(1);
-            (media_width, 120, true)
-        }
-        (NotificationPresentation::Inbox, NotificationImagePresentation::WideMedia) => {
-            (410, 180, true)
-        }
-        (NotificationPresentation::Inbox, NotificationImagePresentation::PortraitMedia) => {
-            (410, 180, false)
-        }
-        (NotificationPresentation::Toast { .. }, NotificationImagePresentation::PortraitMedia) => {
-            return None;
-        }
-    };
-    Some(NotificationAttachment {
-        picture: scaled_notification_picture(image, width, height, cover),
-        kind,
-    })
 }
 
 fn notification_image_presentation(width: i32, height: i32) -> NotificationImagePresentation {
@@ -2777,32 +2750,6 @@ fn notification_image_presentation(width: i32, height: i32) -> NotificationImage
     }
 }
 
-fn scaled_notification_picture(
-    image: image::DynamicImage,
-    width: u32,
-    height: u32,
-    cover: bool,
-) -> gtk::Picture {
-    let rendered = if cover {
-        image.resize_to_fill(width, height, image::imageops::FilterType::Lanczos3)
-    } else {
-        image.thumbnail(width, height)
-    };
-    let rgba = rendered.into_rgba8();
-    let texture_width = i32::try_from(rgba.width()).unwrap_or(i32::MAX);
-    let texture_height = i32::try_from(rgba.height()).unwrap_or(i32::MAX);
-    let stride = usize::try_from(rgba.width()).unwrap_or_default() * 4;
-    let bytes = gtk::glib::Bytes::from_owned(rgba.into_raw());
-    let texture = gtk::gdk::MemoryTexture::new(
-        texture_width,
-        texture_height,
-        gtk::gdk::MemoryFormat::R8g8b8a8,
-        &bytes,
-        stride,
-    );
-    gtk::Picture::for_paintable(&texture)
-}
-
 fn notification_age_label(received_at: i64, now_epoch: i64) -> String {
     let elapsed = now_epoch.saturating_sub(received_at).max(0);
     match elapsed {
@@ -2814,19 +2761,55 @@ fn notification_age_label(received_at: i64, now_epoch: i64) -> String {
 }
 
 fn notification_icon(notification: &Notification) -> gtk::Image {
-    if let Some(icon) = notification.app_icon.as_deref() {
-        let path = icon
-            .strip_prefix("file://")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(icon));
-        if path.is_absolute() && path.is_file() {
-            return gtk::Image::from_file(path);
-        }
-        if !icon.contains('/') {
-            return gtk::Image::from_icon_name(icon);
-        }
+    let source = notification.app_icon.as_deref().unwrap_or_default();
+    if !source.is_empty() && !source.contains('/') {
+        return gtk::Image::from_icon_name(source);
     }
-    gtk::Image::from_icon_name("preferences-system-notifications-symbolic")
+    let icon = gtk::Image::from_icon_name("preferences-system-notifications-symbolic");
+    let file = if source.starts_with("file://") {
+        gtk::gio::File::for_uri(source)
+    } else if std::path::Path::new(source).is_absolute() {
+        gtk::gio::File::for_path(source)
+    } else {
+        return icon;
+    };
+    // Path-based application icons can be as large as attachments. Let GIO
+    // load them asynchronously at icon size, including SVGs from icon themes.
+    let target = icon.downgrade();
+    glib::spawn_future_local(async move {
+        use gtk::gio::{FileQueryInfoFlags, FileType};
+        let priority = glib::Priority::DEFAULT;
+        if file.is_native()
+            && let Ok(info) = file
+                .query_info_future(
+                    "standard::type,standard::size",
+                    FileQueryInfoFlags::NONE,
+                    priority,
+                )
+                .await
+            && info.file_type() == FileType::Regular
+            && info.size() <= 16 * 1024 * 1024
+            && let Ok(stream) = file.read_future(priority).await
+            && let Ok(pixels) =
+                gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale_future(&stream, 64, 64, true).await
+            && let Some(icon) = target.upgrade()
+        {
+            let format = if pixels.has_alpha() {
+                gtk::gdk::MemoryFormat::R8g8b8a8
+            } else {
+                gtk::gdk::MemoryFormat::R8g8b8
+            };
+            let texture = gtk::gdk::MemoryTexture::new(
+                pixels.width(),
+                pixels.height(),
+                format,
+                &pixels.read_pixel_bytes(),
+                pixels.rowstride() as usize,
+            );
+            icon.set_paintable(Some(&texture));
+        }
+    });
+    icon
 }
 
 fn suggestion_row(
@@ -3767,6 +3750,68 @@ mod tests {
         assert_eq!(spec.media.as_ref().unwrap().player, "spotify");
         assert_eq!(spec.timers[0].remaining_seconds, 125);
         assert!(!spec.timers[0].paused);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run separately with --ignored"]
+    fn notification_replacement_cancels_stale_thumbnails_and_refreshes_age() {
+        use super::{NotificationPresentation, NotificationRow};
+        use gtk4::prelude::*;
+        use std::time::{Duration, Instant};
+
+        gtk4::init().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let wide = directory.path().join("wide.png");
+        let square = directory.path().join("square.png");
+        image::DynamicImage::new_rgba8(1440, 1100)
+            .save(&wide)
+            .unwrap();
+        image::DynamicImage::new_rgba8(64, 64)
+            .save(&square)
+            .unwrap();
+        let mut item = crate::Notification {
+            image_path: Some(wide.clone()),
+            received_at: 1_000,
+            summary: "Ready immediately".into(),
+            ..Default::default()
+        };
+        let context = glib::MainContext::default();
+        let presentation = NotificationPresentation::Inbox;
+        let card = NotificationRow::new(&item, None, presentation);
+        assert!(card.overlay.child().is_some());
+        assert!(!card.widget.has_css_class("has-media"));
+        while context.pending() {
+            context.iteration(false);
+        }
+        let previous = card.image_task.borrow().as_ref().unwrap().source().clone();
+        item.image_path = Some(square);
+        card.update(&item, None, presentation);
+        assert!(previous.is_destroyed());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let task = card.image_task.borrow().as_ref().unwrap().source().clone();
+        while !task.is_destroyed() {
+            assert!(Instant::now() < deadline, "thumbnail did not arrive");
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!card.widget.has_css_class("has-media"));
+        let content = card.overlay.child().unwrap();
+        assert!(
+            content
+                .first_child()
+                .unwrap()
+                .has_css_class("notification-main")
+        );
+        card.refresh_age(item.received_at, 1_060);
+        assert_eq!(card.age.borrow().as_ref().unwrap().label(), "1m");
+        assert_eq!(card.overlay.child(), Some(content));
+
+        item.image_path = Some(wide);
+        card.update(&item, None, presentation);
+        let pending = card.image_task.borrow().as_ref().unwrap().source().clone();
+        drop(card);
+        assert!(pending.is_destroyed());
     }
 
     #[test]

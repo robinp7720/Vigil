@@ -763,6 +763,7 @@ mod tests {
             actions: Vec::new(),
             urgency: NotificationUrgency::Normal,
             image_path: None,
+            transient_image: None,
             desktop_entry: None,
             progress: None,
             received_at: 0,

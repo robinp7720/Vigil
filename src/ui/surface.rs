@@ -2572,9 +2572,7 @@ fn build_status_button(
         let right_click = gtk::GestureClick::new();
         right_click.set_button(3);
         right_click.connect_released(move |gesture, _, _, _| {
-            if let Ok(state) = control.snapshot() {
-                let _ = control.set_dnd(!state.dnd);
-            }
+            let _ = control.toggle_dnd();
             gesture.set_state(gtk::EventSequenceState::Claimed);
         });
         button.add_controller(right_click);
