@@ -9,6 +9,7 @@ mod time;
 use audio::*;
 use connectivity::*;
 use power::*;
+pub(super) use power::{battery_hero_detail, battery_level_icon, format_watts};
 use time::*;
 
 use std::cell::{Cell, RefCell};
@@ -488,7 +489,11 @@ pub fn build_control_center_spec(snapshot: &BarSnapshot) -> ControlCenterSpec {
         power: QuickControlSpec {
             icon_name: power_profile_icon(&system.power.profile).to_string(),
             label: "Power".to_string(),
-            detail: power_profile_label(&system.power.profile).to_string(),
+            detail: if system.power.profiles_unavailable {
+                "Unavailable".into()
+            } else {
+                power_profile_label(&system.power.profile).to_string()
+            },
             enabled: system.power.profile != PowerProfile::Balanced,
             available: true,
             toggle_available: false,
@@ -2139,6 +2144,12 @@ impl ControlCenterView {
         }
         if matches!(page, Overview) && previous.is_none_or(|old| old.power != spec.power) {
             update_action_tile(&self.power_tile, &spec.power);
+            self.power_tile.action.set_sensitive(
+                spec.power_page
+                    .profiles
+                    .iter()
+                    .any(|option| option.available),
+            );
         }
         if matches!(page, Overview | Audio) && previous.is_none_or(|old| old.audio != spec.audio) {
             let volume = spec.audio.percent.unwrap_or_default();
@@ -3593,6 +3604,26 @@ mod tests {
         let charging = power_page_spec(&power);
         assert_eq!(charging.hero_detail, "Charging · 40 min to full");
         assert_eq!(charging.stats[0].label, "Charging at");
+    }
+
+    #[test]
+    fn idle_battery_and_unavailable_profiles_do_not_offer_fake_readings() {
+        let mut power = PowerState {
+            battery_present: true,
+            profiles_unavailable: true,
+            ..Default::default()
+        };
+        power.stats.battery_idle = Some(crate::model::BatteryIdle::PluggedIn);
+        let spec = power_page_spec(&power);
+        assert_eq!(spec.hero_detail, "Plugged in · not charging");
+        assert!(
+            spec.profiles
+                .iter()
+                .all(|profile| !profile.available && !profile.selected)
+        );
+        assert!(spec.stats.is_empty());
+        power.stats.battery_idle = Some(crate::model::BatteryIdle::Full);
+        assert_eq!(power_page_spec(&power).hero_detail, "Fully charged");
     }
 
     #[test]

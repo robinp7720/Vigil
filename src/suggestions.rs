@@ -492,6 +492,7 @@ fn live_suggestions(
     let power = &snapshot.system.power;
     if power.battery_present
         && !power.charging
+        && power.stats.battery_idle.is_none()
         && power
             .battery_percent
             .is_some_and(|percent| percent <= config.thresholds.battery_low_percent)
@@ -833,7 +834,9 @@ fn capture_context(snapshot: &BarSnapshot, detail: RoutineContextDetail) -> Rout
         .items
         .values()
         .max_by_key(|activity| activity.started_at);
-    let on_battery = snapshot.system.power.battery_present && !snapshot.system.power.charging;
+    let on_battery = snapshot.system.power.battery_present
+        && !snapshot.system.power.charging
+        && snapshot.system.power.stats.battery_idle.is_none();
 
     match detail {
         RoutineContextDetail::TimingOnly => RoutineContext::default(),

@@ -338,6 +338,7 @@ fn preview_snapshot(connectors: &[String], scenario: &str, now_epoch: i64) -> cr
                 battery_percent: Some(78),
                 charging: false,
                 profile: crate::PowerProfile::Balanced,
+                profiles_unavailable: false,
                 available_profiles: vec![
                     crate::PowerProfile::PowerSaver,
                     crate::PowerProfile::Balanced,
@@ -345,6 +346,7 @@ fn preview_snapshot(connectors: &[String], scenario: &str, now_epoch: i64) -> cr
                 ],
                 performance_degraded: None,
                 stats: crate::PowerStats {
+                    battery_idle: None,
                     energy_rate_mw: Some(8_400),
                     time_to_empty_seconds: Some(5 * 3_600 + 12 * 60),
                     time_to_full_seconds: None,

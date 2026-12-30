@@ -475,6 +475,8 @@ fn power_semantically_equal(left: &PowerState, right: &PowerState) -> bool {
     left.battery_present == right.battery_present
         && left.battery_percent == right.battery_percent
         && left.charging == right.charging
+        && left.stats.battery_idle == right.stats.battery_idle
+        && left.profiles_unavailable == right.profiles_unavailable
         && left.profile == right.profile
 }
 

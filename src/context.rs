@@ -294,7 +294,7 @@ fn battery_candidates(power: &PowerState, thresholds: &ThresholdConfig) -> Vec<C
         return Vec::new();
     };
 
-    if power.charging {
+    if power.charging || power.stats.battery_idle.is_some() {
         return Vec::new();
     }
 

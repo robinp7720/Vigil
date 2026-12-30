@@ -386,7 +386,9 @@ fn power_button(snapshot: &BarSnapshot, config: &AppConfig) -> SystemButtonSpec 
     if snapshot.system.power.battery_present {
         if snapshot.system.power.charging {
             classes.push("charging".to_string());
-        } else if let Some(severity) = battery_severity_class(snapshot, config) {
+        } else if snapshot.system.power.stats.battery_idle.is_none()
+            && let Some(severity) = battery_severity_class(snapshot, config)
+        {
             classes.push(severity.to_string());
         }
     }
@@ -395,7 +397,7 @@ fn power_button(snapshot: &BarSnapshot, config: &AppConfig) -> SystemButtonSpec 
     let percent = snapshot.system.power.battery_percent;
     let (icon_name, label) = if snapshot.system.power.battery_present {
         (
-            power_icon(percent, snapshot.system.power.charging),
+            super::control_center::battery_level_icon(percent, snapshot.system.power.charging),
             percent.map(|value| format!("{value}%")),
         )
     } else {
@@ -405,13 +407,7 @@ fn power_button(snapshot: &BarSnapshot, config: &AppConfig) -> SystemButtonSpec 
         id: SystemModuleId::Power,
         icon_name: icon_name.to_string(),
         label,
-        tooltip: with_health_note(
-            format!(
-                "{}\nScroll to switch power profiles",
-                power_tooltip(snapshot)
-            ),
-            health,
-        ),
+        tooltip: with_health_note(power_tooltip(snapshot), health),
         classes,
         secondary_action: None,
     }
@@ -500,17 +496,6 @@ fn audio_icon(audio: &AudioState, bluetooth_off: bool) -> &'static str {
     }
 }
 
-fn power_icon(percent: Option<u8>, charging: bool) -> &'static str {
-    match (percent.unwrap_or(100), charging) {
-        (_, true) => "battery-level-100-charging-symbolic",
-        (0..=10, false) => "battery-level-10-symbolic",
-        (11..=30, false) => "battery-level-30-symbolic",
-        (31..=60, false) => "battery-level-50-symbolic",
-        (61..=80, false) => "battery-level-80-symbolic",
-        _ => "battery-level-100-symbolic",
-    }
-}
-
 fn network_tooltip(snapshot: &BarSnapshot) -> String {
     match snapshot.system.network.connectivity {
         ConnectivityState::Connected => snapshot
@@ -559,21 +544,38 @@ fn audio_tooltip(snapshot: &BarSnapshot, carries_bluetooth: bool) -> String {
 }
 
 fn power_tooltip(snapshot: &BarSnapshot) -> String {
-    if !snapshot.system.power.battery_present {
-        return format!(
-            "Power profile: {}",
-            power_profile_label(snapshot.system.power.profile.clone())
-        );
+    let power = &snapshot.system.power;
+    let mut lines = Vec::new();
+    if power.battery_present {
+        let level = power
+            .battery_percent
+            .map_or_else(|| "Battery".to_string(), |p| format!("Battery {p}%"));
+        lines.push(format!(
+            "{level} · {}",
+            super::control_center::battery_hero_detail(power)
+        ));
+        if let Some(rate) = power.stats.energy_rate_mw {
+            let flow = if power.charging {
+                "Charging at"
+            } else {
+                "Draw"
+            };
+            lines.push(format!(
+                "{flow}: {}",
+                super::control_center::format_watts(rate)
+            ));
+        }
     }
-    let battery = match snapshot.system.power.battery_percent {
-        Some(percent) if snapshot.system.power.charging => format!("Battery {percent}% (charging)"),
-        Some(percent) => format!("Battery {percent}%"),
-        None => "Battery unavailable".to_string(),
-    };
-    format!(
-        "{battery}\nProfile: {}",
-        power_profile_label(snapshot.system.power.profile.clone())
-    )
+    if power.profiles_unavailable {
+        lines.push("Power profiles unavailable".into());
+    } else {
+        lines.push(format!(
+            "Power profile: {}",
+            power_profile_label(power.profile.clone())
+        ));
+        lines.push("Scroll to switch power profiles".into());
+    }
+    lines.join("\n")
 }
 
 fn media_summary(media: &crate::MediaState) -> String {
@@ -1111,10 +1113,15 @@ mod tests {
         let cluster = build_system_cluster(&snapshot, &AppConfig::default());
         let power = cluster.module(SystemModuleId::Power);
         assert_eq!(power.label.as_deref(), Some("88%"));
+        assert_eq!(power.icon_name, "battery-level-90-charging-symbolic");
         assert!(power.classes.iter().any(|class| class == "charging"));
 
         snapshot.system.power.battery_percent = Some(15);
         snapshot.system.power.charging = false;
+        snapshot.system.power.stats.time_to_empty_seconds = Some(1800);
+        snapshot.system.power.stats.energy_rate_mw = Some(8100);
+        let tooltip = super::power_tooltip(&snapshot);
+        assert!(tooltip.contains("30 min left") && tooltip.contains("8.1 W"));
         let cluster = build_system_cluster(&snapshot, &AppConfig::default());
         let power = cluster.module(SystemModuleId::Power);
         assert!(power.classes.iter().any(|class| class == "warning"));

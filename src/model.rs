@@ -571,6 +571,8 @@ pub struct PowerState {
     pub battery_percent: Option<u8>,
     pub charging: bool,
     pub profile: PowerProfile,
+    #[serde(default)]
+    pub profiles_unavailable: bool,
     /// Profiles the daemon offers; empty when it could not be asked.
     #[serde(default)]
     pub available_profiles: Vec<PowerProfile>,
@@ -583,10 +585,19 @@ pub struct PowerState {
     pub changed_at: i64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BatteryIdle {
+    Full,
+    PluggedIn,
+    Unknown,
+}
+
 /// Live readings shown on the Power page. Every field is optional because
 /// desktops, laptops and sandboxes expose different subsets of them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PowerStats {
+    #[serde(default)]
+    pub battery_idle: Option<BatteryIdle>,
     /// Battery charge or discharge rate in milliwatts.
     pub energy_rate_mw: Option<u32>,
     pub time_to_empty_seconds: Option<u64>,

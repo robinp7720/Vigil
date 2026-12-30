@@ -63,14 +63,16 @@ pub(super) fn power_page_spec(power: &crate::PowerState) -> PowerPageSpec {
         .iter()
         .map(|profile| PowerProfileOptionSpec {
             profile: profile.clone(),
-            // An empty list means the daemon could not be asked; offer all.
-            available: power.available_profiles.is_empty()
-                || power.available_profiles.contains(profile),
-            selected: power.profile == *profile,
+            // The command fallback reports the active profile without listing options.
+            available: !power.profiles_unavailable
+                && (power.available_profiles.is_empty()
+                    || power.available_profiles.contains(profile)),
+            selected: !power.profiles_unavailable && power.profile == *profile,
         })
         .collect();
     let (profile_note, performance_degraded) = match power.performance_degraded.as_deref() {
         Some(reason) => (performance_degraded_label(reason), true),
+        None if power.profiles_unavailable => ("Power profiles unavailable".into(), true),
         None => (power_profile_description(&power.profile).to_string(), false),
     };
 
@@ -175,13 +177,22 @@ pub(super) fn power_page_spec(power: &crate::PowerState) -> PowerPageSpec {
     }
 }
 
-pub(super) fn battery_hero_detail(power: &crate::PowerState) -> String {
+pub(crate) fn battery_hero_detail(power: &crate::PowerState) -> String {
     let stats = &power.stats;
     let held = stats
         .charge_limit_percent
         .zip(power.battery_percent)
         .filter(|(limit, percent)| percent >= limit);
-    if power.charging {
+    use crate::model::BatteryIdle;
+    match stats.battery_idle {
+        Some(BatteryIdle::Full) => return "Fully charged".into(),
+        Some(BatteryIdle::PluggedIn) if held.is_none() => {
+            return "Plugged in · not charging".into();
+        }
+        Some(BatteryIdle::Unknown) => return "Battery status unavailable".into(),
+        _ => {}
+    }
+    if power.charging || stats.battery_idle.is_some() {
         if let Some((limit, _)) = held {
             format!("Plugged in · held at {limit}%")
         } else if let Some(seconds) = stats.time_to_full_seconds {
@@ -198,7 +209,7 @@ pub(super) fn battery_hero_detail(power: &crate::PowerState) -> String {
     }
 }
 
-pub(super) fn battery_level_icon(percent: Option<u8>, charging: bool) -> &'static str {
+pub(crate) fn battery_level_icon(percent: Option<u8>, charging: bool) -> &'static str {
     const DISCHARGING: [&str; 11] = [
         "battery-level-0-symbolic",
         "battery-level-10-symbolic",
@@ -245,7 +256,7 @@ pub(super) fn format_duration(seconds: u64) -> String {
     }
 }
 
-pub(super) fn format_watts(milliwatts: u32) -> String {
+pub(crate) fn format_watts(milliwatts: u32) -> String {
     format!("{:.1} W", f64::from(milliwatts) / 1_000.0)
 }
 

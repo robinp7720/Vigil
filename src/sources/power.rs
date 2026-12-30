@@ -20,6 +20,7 @@ use crate::{
 };
 
 use super::SourceSupervisor;
+use crate::model::BatteryIdle;
 
 // Short enough for the Power page's live readings to feel current.
 const POWER_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -46,6 +47,7 @@ struct BatterySnapshot {
     present: bool,
     battery_percent: Option<u8>,
     charging: bool,
+    idle: Option<BatteryIdle>,
     time_to_empty_seconds: Option<u64>,
     time_to_full_seconds: Option<u64>,
 }
@@ -138,7 +140,9 @@ fn publish_power_snapshot(
     connection: Option<&Connection>,
 ) -> Result<()> {
     let battery = read_power_battery(connection)?;
-    let profiles = read_power_profiles(connection).unwrap_or_default();
+    let profiles = read_power_profiles(connection);
+    let profiles_unavailable = profiles.is_err();
+    let profiles = profiles.unwrap_or_default();
     let mut stats = read_cpu_stats(Path::new(CPU_SYSFS_PATH), Path::new(HWMON_PATH));
     if battery.present {
         merge_battery_stats(
@@ -152,6 +156,7 @@ fn publish_power_snapshot(
         battery_percent: battery.battery_percent,
         charging: battery.charging,
         profile: profiles.active,
+        profiles_unavailable,
         available_profiles: profiles.available,
         performance_degraded: profiles.degraded,
         stats,
@@ -212,7 +217,16 @@ fn read_upower_battery(connection: &Connection) -> Result<BatterySnapshot> {
     Ok(BatterySnapshot {
         present: true,
         battery_percent: Some(clamp_percent_f64(percentage)),
-        charging: matches!(state, 1 | 4 | 5),
+        charging: state == 1,
+        idle: match state {
+            1 | 2 | 3 | 6 => None,
+            4 => Some(BatteryIdle::Full),
+            5 => Some(BatteryIdle::PluggedIn),
+            _ if matches!(upower.get_property::<bool>("OnBattery"), Ok(false)) => {
+                Some(BatteryIdle::PluggedIn)
+            }
+            _ => Some(BatteryIdle::Unknown),
+        },
         time_to_empty_seconds: positive_seconds(time_to_empty),
         time_to_full_seconds: positive_seconds(time_to_full),
     })
@@ -233,14 +247,22 @@ fn read_sysfs_battery(root: &Path) -> Result<BatterySnapshot> {
         .iter()
         .map(|path| read_trimmed(path.join("status")))
         .collect::<Result<Vec<_>>>()?;
-    let charging = statuses
-        .iter()
-        .any(|status| matches!(status.as_str(), "Charging" | "Full"));
+    let charging = statuses.iter().any(|status| status == "Charging");
+    let idle = if charging || statuses.iter().any(|status| status == "Discharging") {
+        None
+    } else if statuses.iter().all(|status| status == "Full") {
+        Some(BatteryIdle::Full)
+    } else if statuses.iter().any(|status| status == "Not charging") {
+        Some(BatteryIdle::PluggedIn)
+    } else {
+        Some(BatteryIdle::Unknown)
+    };
 
     Ok(BatterySnapshot {
         present: true,
         battery_percent,
         charging,
+        idle,
         ..BatterySnapshot::default()
     })
 }
@@ -319,6 +341,10 @@ fn merge_battery_stats(stats: &mut PowerStats, battery: &PowerStats, snapshot: &
     stats.energy_full_design_mwh = battery.energy_full_design_mwh;
     stats.cycle_count = battery.cycle_count;
     stats.charge_limit_percent = battery.charge_limit_percent;
+    stats.battery_idle = snapshot.idle;
+    if snapshot.idle.is_some() {
+        return;
+    }
     // Round to 0.1 W so tiny fluctuations do not redraw the bar every poll.
     stats.energy_rate_mw = battery
         .energy_rate_mw
@@ -754,6 +780,27 @@ mod tests {
         assert!(laptop.present);
         assert_eq!(laptop.battery_percent, Some(73));
         assert!(!laptop.charging);
+        assert_eq!(laptop.idle, None);
+        use crate::model::BatteryIdle;
+        for (status, idle) in [
+            ("Full", BatteryIdle::Full),
+            ("Not charging", BatteryIdle::PluggedIn),
+            ("Unknown", BatteryIdle::Unknown),
+        ] {
+            fs::write(battery.join("status"), status).unwrap();
+            let snapshot = read_sysfs_battery(&root).unwrap();
+            assert!(!snapshot.charging);
+            let mut stats = crate::PowerStats::default();
+            let raw = crate::PowerStats {
+                energy_rate_mw: Some(5400),
+                energy_now_mwh: Some(18000),
+                ..Default::default()
+            };
+            merge_battery_stats(&mut stats, &raw, &snapshot);
+            assert_eq!(stats.battery_idle, Some(idle));
+            assert_eq!(stats.energy_rate_mw, None);
+            assert_eq!(stats.time_to_empty_seconds, None);
+        }
 
         fs::remove_dir_all(root).unwrap();
     }
