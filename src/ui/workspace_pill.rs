@@ -23,6 +23,7 @@ use gtk4 as gtk;
 use crate::swipe::{SwipeFeed, WorkspaceSwipe};
 
 use super::morph::{MorphRect, Spring, SpringParams};
+use super::morph_bin::animations_enabled;
 
 /// Critically damped regardless of motion style: the pill glides into place
 /// and never overshoots or wobbles.
@@ -108,7 +109,7 @@ impl WorkspacePill {
         root.set_measure_overlay(strip, true);
         // Reserved room past the pill stays empty rather than stretching the strip.
         strip.set_halign(gtk::Align::Start);
-        strip.add_css_class("has-pill");
+        update_class(strip, "has-pill", animations_enabled());
 
         let state = Rc::new(PillState {
             output_name,
@@ -148,7 +149,31 @@ impl WorkspacePill {
 }
 
 impl PillState {
+    /// The active button already paints its own background without the
+    /// has-pill class. Use that static rendering for reduced motion.
+    fn show_static(&self) {
+        if !self.strip.has_css_class("has-pill") {
+            return;
+        }
+        self.pill.set_visible(false);
+        self.motion.take();
+        self.reserve_width(None);
+        self.strip.remove_css_class("has-pill");
+        self.strip.remove_css_class("pill-moving");
+        for (_, button) in self.buttons.borrow().iter() {
+            button.remove_css_class("under-pill");
+        }
+    }
+
     fn ensure_ticking(self: &Rc<Self>) {
+        if !animations_enabled() {
+            if let Some(tick) = self.tick.take() {
+                tick.remove();
+            }
+            self.show_static();
+            return;
+        }
+        update_class(&self.strip, "has-pill", true);
         if self.tick.borrow().is_some() {
             return;
         }
@@ -158,6 +183,11 @@ impl PillState {
             let Some(state) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
+            if !animations_enabled() {
+                state.show_static();
+                state.tick.take();
+                return glib::ControlFlow::Break;
+            }
             let now = clock.frame_time();
             let seconds = state
                 .last_frame_us
@@ -388,6 +418,31 @@ mod tests {
             to: to.map(str::to_string),
             progress,
         }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run separately with --ignored"]
+    fn reduced_motion_uses_the_active_button_without_a_tick() {
+        gtk::init().unwrap();
+        let settings = gtk::Settings::default().unwrap();
+        let initial = settings.is_gtk_enable_animations();
+        settings.set_gtk_enable_animations(true);
+        let strip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let button = gtk::Button::new();
+        button.add_css_class("active");
+        strip.append(&button);
+        let pill = WorkspacePill::new(&strip, "test".into(), 2.);
+        pill.sync(vec![("one".into(), button.clone())], Some("one".into()));
+        assert!(pill.state.tick.borrow().is_some());
+
+        settings.set_gtk_enable_animations(false);
+        let _hold = pill.hold();
+        wake_all();
+        assert!(pill.state.tick.borrow().is_none());
+        assert!(!strip.has_css_class("has-pill"));
+        assert!(!pill.state.pill.is_visible());
+        assert!(button.has_css_class("active"));
+        settings.set_gtk_enable_animations(initial);
     }
 
     #[test]

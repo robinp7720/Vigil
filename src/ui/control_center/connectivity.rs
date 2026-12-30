@@ -393,25 +393,15 @@ pub(super) fn update_bluetooth_page(
     }));
     page.state
         .set_label(if spec.powered { "On" } else { "Off" });
-    page.detail.set_label(if !spec.powered {
-        "Turn on Bluetooth to find devices"
-    } else if spec.discovering {
-        match spec.connected_count {
-            0 => "Scanning for nearby devices…",
-            1 => "1 connected · Scanning…",
-            count => {
-                return page
-                    .detail
-                    .set_label(&format!("{count} connected · Scanning…"));
-            }
-        }
-    } else {
-        match spec.connected_count {
-            0 => "No devices connected",
-            1 => "1 device connected",
-            count => return page.detail.set_label(&format!("{count} devices connected")),
-        }
-    });
+    let detail = match (spec.powered, spec.discovering, spec.connected_count) {
+        (false, _, _) => "Turn on Bluetooth to find devices".to_string(),
+        (true, true, 0) => "Scanning for nearby devices…".to_string(),
+        (true, true, count) => format!("{count} connected · Scanning…"),
+        (true, false, 0) => "No devices connected".to_string(),
+        (true, false, 1) => "1 device connected".to_string(),
+        (true, false, count) => format!("{count} devices connected"),
+    };
+    page.detail.set_label(&detail);
     page.toggle.set_active(spec.powered);
     page.toggle.set_sensitive(spec.available);
 
@@ -589,14 +579,20 @@ pub(super) fn bluetooth_device_row(
         let forget = icon_button("user-trash-symbolic", &format!("Forget {}", device.name));
         forget.add_css_class("bluetooth-forget-button");
         forget.set_sensitive(device.operation.is_none());
-        let row_for_confirm = row.clone();
+        let row_for_confirm = row.downgrade();
         let sender_for_forget = sender.clone();
         let address = device.address.clone();
         let name = device.name.clone();
-        forget.connect_clicked(move |_| {
+        forget.connect_clicked(move |button| {
+            let Some(row_for_confirm) = row_for_confirm.upgrade() else {
+                return;
+            };
+            let mut original = Vec::new();
             while let Some(child) = row_for_confirm.first_child() {
                 row_for_confirm.remove(&child);
+                original.push(child);
             }
+            let focus = button.downgrade();
             row_for_confirm.add_css_class("confirming");
             let question = gtk::Label::new(Some(&format!("Forget {name}?")));
             question.set_xalign(0.0);
@@ -605,9 +601,21 @@ pub(super) fn bluetooth_device_row(
             cancel.add_css_class("compact-action");
             let forget_confirm = gtk::Button::with_label("Forget");
             forget_confirm.add_css_class("destructive-action");
-            let row_for_cancel = row_for_confirm.clone();
+            let row_for_cancel = row_for_confirm.downgrade();
             cancel.connect_clicked(move |_| {
-                row_for_cancel.set_visible(false);
+                let Some(row) = row_for_cancel.upgrade() else {
+                    return;
+                };
+                while let Some(child) = row.first_child() {
+                    row.remove(&child);
+                }
+                row.remove_css_class("confirming");
+                for child in &original {
+                    row.append(child);
+                }
+                if let Some(button) = focus.upgrade() {
+                    button.grab_focus();
+                }
             });
             let sender = sender_for_forget.clone();
             let address = address.clone();
@@ -623,6 +631,7 @@ pub(super) fn bluetooth_device_row(
             row_for_confirm.append(&question);
             row_for_confirm.append(&cancel);
             row_for_confirm.append(&forget_confirm);
+            cancel.grab_focus();
         });
         row.append(&forget);
     }
@@ -684,8 +693,11 @@ pub(super) fn bluetooth_pairing_prompt(
             let accept = gtk::Button::with_label("Continue");
             accept.add_css_class("primary-action");
             accept.set_sensitive(false);
-            let accept_for_change = accept.clone();
+            let accept_for_change = accept.downgrade();
             entry.connect_changed(move |entry| {
+                let Some(accept_for_change) = accept_for_change.upgrade() else {
+                    return;
+                };
                 let value = entry.text();
                 accept_for_change.set_sensitive(
                     !value.is_empty()
@@ -695,10 +707,12 @@ pub(super) fn bluetooth_pairing_prompt(
                             .all(|character| character.is_ascii_alphanumeric()),
                 );
             });
-            let sender = sender.clone();
-            let entry_for_click = entry.clone();
+            let entry_for_click = entry.downgrade();
             let prompt_id = prompt.id;
             accept.connect_clicked(move |_| {
+                let Some(entry_for_click) = entry_for_click.upgrade() else {
+                    return;
+                };
                 send_bluetooth_action(
                     &sender,
                     "pairing-response",
@@ -722,17 +736,22 @@ pub(super) fn bluetooth_pairing_prompt(
             let accept = gtk::Button::with_label("Continue");
             accept.add_css_class("primary-action");
             accept.set_sensitive(false);
-            let accept_for_change = accept.clone();
+            let accept_for_change = accept.downgrade();
             entry.connect_changed(move |entry| {
+                let Some(accept_for_change) = accept_for_change.upgrade() else {
+                    return;
+                };
                 let value = entry.text();
                 accept_for_change.set_sensitive(
                     !value.is_empty() && value.chars().all(|character| character.is_ascii_digit()),
                 );
             });
-            let sender = sender.clone();
-            let entry_for_click = entry.clone();
+            let entry_for_click = entry.downgrade();
             let prompt_id = prompt.id;
             accept.connect_clicked(move |_| {
+                let Some(entry_for_click) = entry_for_click.upgrade() else {
+                    return;
+                };
                 if let Ok(passkey) = entry_for_click.text().parse::<u32>() {
                     send_bluetooth_action(
                         &sender,
@@ -877,5 +896,48 @@ pub(super) fn format_rate_unit(value: f64, unit: &str) -> String {
         format!("{value:.1} {unit}")
     } else {
         format!("{value:.0} {unit}")
+    }
+}
+
+#[test]
+#[ignore = "requires a GTK display; run separately with --ignored"]
+fn pairing_inputs_and_buttons_release_with_their_prompt() {
+    gtk::init().unwrap();
+    for kind in [
+        BluetoothPairingPromptKind::EnterPinCode,
+        BluetoothPairingPromptKind::EnterPasskey,
+    ] {
+        let prompt = BluetoothPairingPrompt {
+            id: 1,
+            address: "01".into(),
+            device_name: "Test keyboard".into(),
+            kind,
+        };
+        let (sender, requests) = std::sync::mpsc::channel();
+        let card = bluetooth_pairing_prompt(&prompt, sender);
+        let actions = card.last_child().unwrap();
+        let entry = actions
+            .prev_sibling()
+            .unwrap()
+            .downcast::<gtk::Entry>()
+            .unwrap();
+        let accept = actions
+            .last_child()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert!(!accept.is_sensitive());
+        entry.set_text("123456");
+        assert!(accept.is_sensitive());
+        accept.emit_clicked();
+        assert!(matches!(
+            requests.try_recv().unwrap().intent,
+            ActionIntent::RespondBluetoothPairing { prompt_id: 1, .. }
+        ));
+        let weak_entry = entry.downgrade();
+        let weak_accept = accept.downgrade();
+        drop((entry, accept, actions, card));
+        assert!(weak_entry.upgrade().is_none());
+        assert!(weak_accept.upgrade().is_none());
     }
 }

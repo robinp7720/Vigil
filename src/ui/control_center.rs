@@ -338,6 +338,7 @@ impl SliderDebounce {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ControlCenterErrors {
+    overview_actions: BTreeSet<ControlCenterFocus>,
     messages: BTreeMap<ControlCenterFocus, String>,
 }
 
@@ -350,7 +351,30 @@ impl ControlCenterErrors {
         self.messages.remove(&focus);
     }
 
+    fn begin(&mut self, focus: ControlCenterFocus, page: ControlCenterFocus) {
+        self.retry(focus);
+        if page == ControlCenterFocus::Overview {
+            self.overview_actions.insert(focus);
+        } else {
+            self.overview_actions.remove(&focus);
+        }
+    }
+
+    fn feedback(&self, page: ControlCenterFocus) -> Option<String> {
+        if let Some(message) = self.message(page) {
+            return Some(message.to_owned());
+        }
+        if page != ControlCenterFocus::Overview {
+            return None;
+        }
+        self.overview_actions.iter().find_map(|&focus| {
+            self.message(focus)
+                .map(|detail| format!("{} · {detail}", focus.title()))
+        })
+    }
+
     pub fn close(&mut self) {
+        self.overview_actions.clear();
         self.messages.clear();
     }
 
@@ -611,6 +635,15 @@ pub(super) fn keyboard_bar_labels(state: &KeyboardLayoutState) -> (String, Strin
 #[derive(Clone)]
 struct NavigationUi {
     page: Rc<Cell<ControlCenterFocus>>,
+    widgets: std::rc::Weak<NavigationWidgets>,
+    errors: Rc<RefCell<ControlCenterErrors>>,
+    pending: Rc<RefCell<BTreeMap<ControlCenterFocus, usize>>>,
+    page_changed: PageChanged,
+    return_origin: Rc<Cell<Option<MorphRect>>>,
+}
+
+struct NavigationWidgets {
+    tiles: RefCell<Vec<(ControlCenterFocus, gtk::Box)>>,
     stack: gtk::Stack,
     back_button: gtk::Button,
     title: gtk::Label,
@@ -618,12 +651,8 @@ struct NavigationUi {
     footer: gtk::Button,
     error_slot: gtk::Box,
     error_label: gtk::Label,
-    errors: Rc<RefCell<ControlCenterErrors>>,
-    pending: Rc<RefCell<BTreeMap<ControlCenterFocus, usize>>>,
-    page_changed: PageChanged,
     page_morph: MorphBin,
     heading_morph: MorphBin,
-    return_origin: Rc<Cell<Option<MorphRect>>>,
 }
 
 type PageChanged = Rc<RefCell<Option<Rc<dyn Fn(ControlCenterFocus)>>>>;
@@ -641,17 +670,20 @@ impl NavigationUi {
     /// Switches immediately to `page` without an inner crossfade; used when opening or
     /// switching pages from a topbar click without replaying the panel entrance.
     fn snap_to(&self, page: ControlCenterFocus) {
+        let Some(ui) = self.widgets.upgrade() else {
+            return;
+        };
         self.page.set(page);
         self.return_origin.set(None);
-        self.stack.set_visible_child_name(page.as_str());
-        self.page_morph.cancel();
-        self.heading_morph.cancel();
-        self.title.set_label(page.title());
-        self.back_button
+        ui.stack.set_visible_child_name(page.as_str());
+        ui.page_morph.cancel();
+        ui.heading_morph.cancel();
+        ui.title.set_label(page.title());
+        ui.back_button
             .set_visible(page != ControlCenterFocus::Overview);
-        self.footer_label
+        ui.footer_label
             .set_label(&format!("Open {} in Luma", page.title()));
-        self.footer.set_visible(page != ControlCenterFocus::AiUsage);
+        ui.footer.set_visible(page != ControlCenterFocus::AiUsage);
         self.render_error();
         if let Some(callback) = self.page_changed.borrow().as_ref() {
             callback(page);
@@ -659,28 +691,31 @@ impl NavigationUi {
     }
 
     fn navigate_with(&self, page: ControlCenterFocus, backwards: bool, origin: Option<MorphRect>) {
+        let Some(ui) = self.widgets.upgrade() else {
+            return;
+        };
         let previous = self.page.get();
         self.page.set(page);
-        let show = || self.stack.set_visible_child_name(page.as_str());
+        let show = || ui.stack.set_visible_child_name(page.as_str());
         let _ = (backwards, origin);
-        if previous == page || !self.page_morph.is_mapped() {
+        if previous == page || !ui.page_morph.is_mapped() {
             self.return_origin.set(None);
             show();
-            self.page_morph.cancel();
-            self.heading_morph.cancel();
-            self.title.set_label(page.title());
+            ui.page_morph.cancel();
+            ui.heading_morph.cancel();
+            ui.title.set_label(page.title());
         } else {
             self.return_origin.set(None);
-            self.page_morph.crossfade(show);
-            self.heading_morph.crossfade(|| {
-                self.title.set_label(page.title());
+            ui.page_morph.crossfade(show);
+            ui.heading_morph.crossfade(|| {
+                ui.title.set_label(page.title());
             });
         }
-        self.back_button
+        ui.back_button
             .set_visible(page != ControlCenterFocus::Overview);
-        self.footer_label
+        ui.footer_label
             .set_label(&format!("Open {} in Luma", page.title()));
-        self.footer.set_visible(page != ControlCenterFocus::AiUsage);
+        ui.footer.set_visible(page != ControlCenterFocus::AiUsage);
         self.render_error();
         if let Some(callback) = self.page_changed.borrow().as_ref() {
             callback(page);
@@ -688,26 +723,47 @@ impl NavigationUi {
     }
 
     fn render_error(&self) {
-        if let Some(message) = self.errors.borrow().message(self.page.get()) {
-            self.error_label.set_label(message);
-            self.error_slot.set_visible(true);
-            self.error_slot.remove_css_class("is-pending");
-            self.error_slot.add_css_class("has-error");
-        } else if self
-            .pending
-            .borrow()
-            .get(&self.page.get())
-            .is_some_and(|count| *count > 0)
+        let Some(ui) = self.widgets.upgrade() else {
+            return;
+        };
+        let page = self.page.get();
+        let errors = self.errors.borrow();
+        let pending = self.pending.borrow();
+        for (focus, tile) in ui.tiles.borrow().iter() {
+            let error = errors.message(*focus);
+            tile.set_tooltip_text(error);
+            if error.is_some() {
+                tile.add_css_class("has-error");
+            } else {
+                tile.remove_css_class("has-error");
+            }
+            if pending.contains_key(focus) {
+                tile.add_css_class("is-pending");
+            } else {
+                tile.remove_css_class("is-pending");
+            }
+        }
+        if let Some(message) = errors.feedback(page) {
+            ui.error_label.set_label(&message);
+            ui.error_slot.set_visible(true);
+            ui.error_slot.remove_css_class("is-pending");
+            ui.error_slot.add_css_class("has-error");
+        } else if pending.contains_key(&page)
+            || (page == ControlCenterFocus::Overview
+                && errors
+                    .overview_actions
+                    .iter()
+                    .any(|focus| pending.contains_key(focus)))
         {
-            self.error_label.set_label("Applying change…");
-            self.error_slot.set_visible(true);
-            self.error_slot.remove_css_class("has-error");
-            self.error_slot.add_css_class("is-pending");
+            ui.error_label.set_label("Applying change…");
+            ui.error_slot.set_visible(true);
+            ui.error_slot.remove_css_class("has-error");
+            ui.error_slot.add_css_class("is-pending");
         } else {
-            self.error_label.set_label("");
-            self.error_slot.set_visible(false);
-            self.error_slot.remove_css_class("has-error");
-            self.error_slot.remove_css_class("is-pending");
+            ui.error_label.set_label("");
+            ui.error_slot.set_visible(false);
+            ui.error_slot.remove_css_class("has-error");
+            ui.error_slot.remove_css_class("is-pending");
         }
     }
 
@@ -739,17 +795,25 @@ struct ActionHandle {
 
 impl ActionHandle {
     fn send(&self, action: &str, intent: ActionIntent) {
-        self.errors.borrow_mut().retry(self.focus);
-        self.navigation.begin_action(self.focus);
+        self.send_from(self.navigation.page.get(), action, intent)
+    }
+
+    fn send_from(&self, page: ControlCenterFocus, action: &str, intent: ActionIntent) {
+        let focus = self.focus;
+        self.errors.borrow_mut().begin(focus, page);
+        self.navigation.begin_action(focus);
         if self
             .sender
             .send(ActionRequest {
-                origin: control_center_origin(self.focus, action),
+                origin: control_center_origin(focus, action),
                 intent,
             })
             .is_err()
         {
-            self.navigation.finish_action(self.focus);
+            self.errors
+                .borrow_mut()
+                .record_failure(focus, "Action service unavailable");
+            self.navigation.finish_action(focus);
         }
     }
 }
@@ -1063,6 +1127,8 @@ pub struct ControlCenterView {
     motion: Rc<ControlCenterMotion>,
     current: Rc<RefCell<ControlCenterSpec>>,
     navigation: NavigationUi,
+    _navigation_widgets: Rc<NavigationWidgets>,
+    suggestions_dirty: Cell<bool>,
     suggestion_list: gtk::Box,
     suggestion_specs: RefCell<Vec<Suggestion>>,
     suggestion_rows: RefCell<BTreeMap<String, gtk::Box>>,
@@ -1131,7 +1197,7 @@ impl ControlCenterView {
         suggestion_engine: Rc<RefCell<SuggestionEngine>>,
         suggestion_dirty: Rc<Cell<bool>>,
         notification_control: Option<NotificationControl>,
-    ) -> Self {
+    ) -> Rc<Self> {
         Self::new_with_waker(
             application,
             monitor,
@@ -1160,7 +1226,7 @@ impl ControlCenterView {
         suggestion_engine: Rc<RefCell<SuggestionEngine>>,
         suggestion_dirty: Rc<super::surface::ContextDirty>,
         notification_control: Option<NotificationControl>,
-    ) -> Self {
+    ) -> Rc<Self> {
         let window = gtk::ApplicationWindow::builder()
             .application(application)
             .title("Vigil Quick Settings")
@@ -1248,8 +1314,8 @@ impl ControlCenterView {
         footer_content.append(&footer_arrow);
         footer.set_child(Some(&footer_content));
 
-        let navigation = NavigationUi {
-            page: Rc::new(Cell::new(ControlCenterFocus::Overview)),
+        let navigation_widgets = Rc::new(NavigationWidgets {
+            tiles: RefCell::default(),
             stack: stack.clone(),
             back_button: back_button.clone(),
             title,
@@ -1257,20 +1323,21 @@ impl ControlCenterView {
             footer: footer.clone(),
             error_slot: error_slot.clone(),
             error_label,
+            page_morph: page_morph.clone(),
+            heading_morph: heading_morph.clone(),
+        });
+        let navigation = NavigationUi {
+            widgets: Rc::downgrade(&navigation_widgets),
+            page: Rc::new(Cell::new(ControlCenterFocus::Overview)),
             errors: errors.clone(),
             pending: Rc::new(RefCell::new(BTreeMap::new())),
             page_changed: Rc::new(RefCell::new(None)),
-            page_morph: page_morph.clone(),
-            heading_morph: heading_morph.clone(),
             return_origin: Rc::new(Cell::new(None)),
         };
 
         let current = Rc::new(RefCell::new(spec.clone()));
         let suppress_controls = Rc::new(Cell::new(false));
         let bluetooth_discovery_active = Rc::new(Cell::new(false));
-        let discovery_sender = action_sender.clone();
-        let discovery_current = current.clone();
-        let discovery_active = bluetooth_discovery_active.clone();
         let brightness_device = Rc::new(RefCell::new(
             spec.brightness.as_ref().map(|value| value.device.clone()),
         ));
@@ -1315,6 +1382,12 @@ impl ControlCenterView {
             ControlCenterFocus::Power,
             &navigation,
         );
+        *navigation_widgets.tiles.borrow_mut() = vec![
+            (ControlCenterFocus::Network, network_tile.root.clone()),
+            (ControlCenterFocus::Bluetooth, bluetooth_tile.root.clone()),
+            (ControlCenterFocus::Audio, audio_tile.root.clone()),
+            (ControlCenterFocus::Power, power_tile.root.clone()),
+        ];
         overview.append(&section_eyebrow("Device controls"));
         overview.append(&quick_grid);
 
@@ -1536,26 +1609,7 @@ impl ControlCenterView {
         stage_box.append(&panel_morph);
         window.set_child(Some(&stage_box));
 
-        let time_page_for_navigation = time_page.clone();
-        let notification_control_for_navigation = notification_control.clone();
         let page_scroll = panel_scroll.vadjustment();
-        *navigation.page_changed.borrow_mut() = Some(Rc::new(move |page| {
-            page_scroll.set_value(page_scroll.lower());
-            sync_bluetooth_discovery(
-                &discovery_sender,
-                &discovery_current,
-                &discovery_active,
-                page == ControlCenterFocus::Bluetooth,
-            );
-            if page == ControlCenterFocus::Clock {
-                reset_time_page(&time_page_for_navigation);
-            }
-            if page == ControlCenterFocus::Notifications
-                && let Some(control) = &notification_control_for_navigation
-            {
-                let _ = control.mark_read();
-            }
-        }));
         {
             let panel = panel_morph.downgrade();
             stage::track_input(&window, move || {
@@ -1812,13 +1866,15 @@ impl ControlCenterView {
 
         let media_widgets = vec![overview_media, detail_media];
         let artwork = ArtworkController::new(&window, &media_widgets);
-        let view = Self {
+        let view = Rc::new(Self {
             window,
             stage_box,
             panel_morph,
             motion,
             current,
             navigation,
+            _navigation_widgets: navigation_widgets,
+            suggestions_dirty: Cell::new(true),
             suggestion_list,
             suggestion_specs: RefCell::new(Vec::new()),
             suggestion_rows: RefCell::new(BTreeMap::new()),
@@ -1871,10 +1927,22 @@ impl ControlCenterView {
             clear_notifications,
             notification_dnd,
             notification_control,
-        };
+        });
+        let weak = Rc::downgrade(&view);
+        *view.navigation.page_changed.borrow_mut() = Some(Rc::new(move |page| {
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            page_scroll.set_value(page_scroll.lower());
+            if page == ControlCenterFocus::Clock {
+                reset_time_page(&view.time_page);
+            }
+            if view.is_visible() {
+                view.enter_page();
+            }
+        }));
         view.navigation
             .navigate(ControlCenterFocus::Overview, false);
-        view.update(spec);
         view
     }
 
@@ -1883,7 +1951,12 @@ impl ControlCenterView {
     }
 
     pub fn set_monitor(&self, monitor: &gtk::gdk::Monitor) {
-        self.window.set_monitor(Some(monitor));
+        if self.window.monitor().as_ref() != Some(monitor) {
+            if self.window.is_visible() {
+                self.dismiss_now();
+            }
+            self.window.set_monitor(Some(monitor));
+        }
     }
 
     pub fn present(&self) {
@@ -1892,6 +1965,9 @@ impl ControlCenterView {
 
     /// Opens at full size beneath the bar. The origin is retained for caller compatibility.
     pub fn present_from(&self, _origin: Option<MorphRect>) {
+        if !self.is_visible() {
+            self.enter_page();
+        }
         let monitor_width = self
             .window
             .monitor()
@@ -1918,6 +1994,15 @@ impl ControlCenterView {
             }
         }
         self.motion.present();
+    }
+
+    fn enter_page(&self) {
+        if self.current_page() == ControlCenterFocus::Notifications
+            && let Some(control) = &self.notification_control
+        {
+            let _ = control.mark_read();
+        }
+        self.render_page(&self.current.borrow(), None);
         sync_bluetooth_discovery(
             &self.timer_sender,
             &self.current,
@@ -1978,193 +2063,312 @@ impl ControlCenterView {
     }
 
     pub fn update(&self, spec: &ControlCenterSpec) {
-        *self.current.borrow_mut() = spec.clone();
-        sync_bluetooth_discovery(
-            &self.timer_sender,
-            &self.current,
-            &self.bluetooth_discovery_active,
-            self.is_visible() && self.current_page() == ControlCenterFocus::Bluetooth,
-        );
-        self.suppress_controls.set(true);
-
-        update_toggle_tile(&self.network_tile, &spec.network);
-        update_toggle_tile(&self.bluetooth_tile, &spec.bluetooth);
-        let quick_layout = (spec.network.available, spec.bluetooth.available);
-        if self.quick_layout.get() != Some(quick_layout) {
-            reflow_quick_grid(
-                &self.quick_grid,
-                [
-                    (&self.network_tile.root, spec.network.available),
-                    (&self.audio_tile.root, true),
-                    (&self.bluetooth_tile.root, spec.bluetooth.available),
-                    (&self.power_tile.root, true),
-                ],
-            );
-            self.quick_layout.set(Some(quick_layout));
+        let previous = self.current.replace(spec.clone());
+        if !self.is_visible() {
+            return;
         }
+        if (self.current_page() == ControlCenterFocus::Network && !spec.network.available)
+            || (self.current_page() == ControlCenterFocus::Bluetooth && !spec.bluetooth.available)
+        {
+            self.navigation.navigate(ControlCenterFocus::Overview, true);
+            return;
+        }
+        if self.current_page() == ControlCenterFocus::Bluetooth {
+            sync_bluetooth_discovery(
+                &self.timer_sender,
+                &self.current,
+                &self.bluetooth_discovery_active,
+                true,
+            );
+        }
+        self.render_page(spec, Some(&previous));
+    }
+
+    // Navigation always populates the destination from the latest snapshot.
+    // While open, compare only the fields used by the visible controls.
+    fn render_page(&self, spec: &ControlCenterSpec, previous: Option<&ControlCenterSpec>) {
+        use ControlCenterFocus::*;
+        let page = self.current_page();
+        let overview = page == Overview;
+        let index = usize::from(!overview);
+        self.suppress_controls.set(true);
         let audio_available = !spec.audio.outputs.is_empty() && spec.audio.percent.is_some();
-        self.audio_tile.detail.set_label(
-            &spec
+        if overview {
+            self.render_suggestions();
+        }
+        if matches!(page, Overview)
+            && previous
+                .is_none_or(|old| old.network != spec.network || old.bluetooth != spec.bluetooth)
+        {
+            update_toggle_tile(&self.network_tile, &spec.network);
+            update_toggle_tile(&self.bluetooth_tile, &spec.bluetooth);
+            let quick_layout = (spec.network.available, spec.bluetooth.available);
+            if self.quick_layout.get() != Some(quick_layout) {
+                reflow_quick_grid(
+                    &self.quick_grid,
+                    [
+                        (&self.network_tile.root, spec.network.available),
+                        (&self.audio_tile.root, true),
+                        (&self.bluetooth_tile.root, spec.bluetooth.available),
+                        (&self.power_tile.root, true),
+                    ],
+                );
+                self.quick_layout.set(Some(quick_layout));
+            }
+        }
+        if matches!(page, Overview) && previous.is_none_or(|old| old.audio != spec.audio) {
+            self.audio_tile.detail.set_label(
+                &spec
+                    .audio
+                    .percent
+                    .map(|percent| {
+                        format!(
+                            "{} · {percent}%",
+                            if spec.audio.muted {
+                                "Muted"
+                            } else {
+                                &spec.audio.detail
+                            }
+                        )
+                    })
+                    .unwrap_or_else(|| spec.audio.detail.clone()),
+            );
+            set_enabled_class(&self.audio_tile.root, audio_available && !spec.audio.muted);
+            self.audio_tile.toggle.set_active(!spec.audio.muted);
+            self.audio_tile.toggle.set_sensitive(audio_available);
+        }
+        if matches!(page, Overview) && previous.is_none_or(|old| old.power != spec.power) {
+            update_action_tile(&self.power_tile, &spec.power);
+        }
+        if matches!(page, Overview | Audio) && previous.is_none_or(|old| old.audio != spec.audio) {
+            let volume = spec.audio.percent.unwrap_or_default();
+            let volume_label = spec
                 .audio
                 .percent
-                .map(|percent| {
-                    format!(
-                        "{} · {percent}%",
-                        if spec.audio.muted {
-                            "Muted"
-                        } else {
-                            &spec.audio.detail
-                        }
-                    )
-                })
-                .unwrap_or_else(|| spec.audio.detail.clone()),
-        );
-        set_enabled_class(&self.audio_tile.root, audio_available && !spec.audio.muted);
-        self.audio_tile.toggle.set_active(!spec.audio.muted);
-        self.audio_tile.toggle.set_sensitive(audio_available);
-        update_action_tile(&self.power_tile, &spec.power);
-
-        let volume = spec.audio.percent.unwrap_or_default();
-        let volume_label = spec
-            .audio
-            .percent
-            .map(|percent| format!("{percent}%"))
-            .unwrap_or_else(|| "--".to_string());
-        for widgets in &self.volume_sliders {
-            widgets.slider.scale.set_value(f64::from(volume));
-            widgets.slider.scale.set_sensitive(audio_available);
-            widgets.slider.value.set_label(&volume_label);
-            widgets
-                .button
-                .set_icon_name(volume_icon_name(spec.audio.muted, spec.audio.percent));
-            widgets
-                .button
-                .set_tooltip_text(Some(if spec.audio.muted { "Unmute" } else { "Mute" }));
-            widgets.button.set_sensitive(audio_available);
-            if spec.audio.muted {
-                widgets.button.add_css_class("muted");
+                .map(|percent| format!("{percent}%"))
+                .unwrap_or_else(|| "--".to_string());
+            {
+                let widgets = &self.volume_sliders[index];
+                widgets.slider.scale.set_value(f64::from(volume));
+                widgets.slider.scale.set_sensitive(audio_available);
+                widgets.slider.value.set_label(&volume_label);
+                widgets
+                    .button
+                    .set_icon_name(volume_icon_name(spec.audio.muted, spec.audio.percent));
+                widgets.button.set_tooltip_text(Some(if spec.audio.muted {
+                    "Unmute"
+                } else {
+                    "Mute"
+                }));
+                widgets.button.set_sensitive(audio_available);
+                if spec.audio.muted {
+                    widgets.button.add_css_class("muted");
+                } else {
+                    widgets.button.remove_css_class("muted");
+                }
+            }
+        }
+        if matches!(page, Overview | Power)
+            && previous.is_none_or(|old| old.brightness != spec.brightness)
+        {
+            if let Some(brightness) = spec.brightness.as_ref() {
+                *self.brightness_device.borrow_mut() = Some(brightness.device.clone());
+                {
+                    let widgets = &self.brightness_sliders[index];
+                    widgets.row.set_visible(true);
+                    widgets.scale.set_value(f64::from(brightness.percent));
+                    widgets.value.set_label(&format!("{}%", brightness.percent));
+                }
             } else {
-                widgets.button.remove_css_class("muted");
+                *self.brightness_device.borrow_mut() = None;
+                {
+                    let widgets = &self.brightness_sliders[index];
+                    widgets.row.set_visible(false);
+                }
             }
         }
-
-        if let Some(brightness) = spec.brightness.as_ref() {
-            *self.brightness_device.borrow_mut() = Some(brightness.device.clone());
-            for widgets in &self.brightness_sliders {
-                widgets.row.set_visible(true);
-                widgets.scale.set_value(f64::from(brightness.percent));
-                widgets.value.set_label(&format!("{}%", brightness.percent));
+        if matches!(page, Overview | Audio) && previous.is_none_or(|old| old.media != spec.media) {
+            update_media(&self.media_widgets[index], spec.media.as_ref());
+            self.artwork.show(spec.media.as_ref(), &self.media_widgets);
+        }
+        if matches!(page, Overview) && previous.is_none_or(|old| old.keyboard != spec.keyboard) {
+            self.keyboard_summary.set_label(&spec.keyboard.summary);
+        }
+        if matches!(page, Storage)
+            && previous.is_none_or(|old| {
+                old.storage != spec.storage || old.storage_health != spec.storage_health
+            })
+        {
+            self.storage
+                .update(&spec.storage, spec.storage_health.as_ref());
+        }
+        if matches!(page, Overview | Resources)
+            && previous.is_none_or(|old| {
+                old.storage != spec.storage || old.storage_health != spec.storage_health
+            })
+        {
+            let storage_summary = storage::summary(&spec.storage, spec.storage_health.as_ref());
+            {
+                let label = &self.storage_summaries[index];
+                label.set_label(&storage_summary);
+                label.set_tooltip_text(Some(&storage_summary));
             }
-        } else {
-            *self.brightness_device.borrow_mut() = None;
-            for widgets in &self.brightness_sliders {
-                widgets.row.set_visible(false);
+        }
+        if matches!(page, AiUsage)
+            && previous.is_none_or(|old| {
+                old.ai_usage != spec.ai_usage || old.ai_usage_health != spec.ai_usage_health
+            })
+        {
+            self.ai_usage
+                .update(&spec.ai_usage, spec.ai_usage_health.as_ref());
+        }
+        if matches!(page, Overview)
+            && previous.is_none_or(|old| {
+                old.ai_usage != spec.ai_usage || old.ai_usage_health != spec.ai_usage_health
+            })
+        {
+            self.ai_usage_summary.set_label(&super::ai_usage::label(
+                &spec.ai_usage,
+                spec.ai_usage_health.as_ref(),
+            ));
+        }
+        if matches!(page, Overview)
+            && previous.is_none_or(|old| {
+                old.cpu_percent != spec.cpu_percent || old.memory_percent != spec.memory_percent
+            })
+        {
+            self.resources_summary.set_label(&format!(
+                "{} / {}",
+                percent_label(spec.cpu_percent),
+                percent_label(spec.memory_percent)
+            ));
+        }
+        if matches!(page, Overview)
+            && previous.is_none_or(|old| {
+                old.battery_present != spec.battery_present
+                    || old.battery_percent != spec.battery_percent
+            })
+        {
+            self.battery_summary_button
+                .set_visible(spec.battery_present);
+            if spec.battery_present {
+                self.battery_summary.set_label(
+                    &spec
+                        .battery_percent
+                        .map(|percent| format!("{percent}%"))
+                        .unwrap_or_else(|| "--".to_string()),
+                );
             }
         }
-
-        for media in &self.media_widgets {
-            update_media(media, spec.media.as_ref());
-        }
-        self.artwork.show(spec.media.as_ref(), &self.media_widgets);
-
-        self.keyboard_summary.set_label(&spec.keyboard.summary);
-        self.storage
-            .update(&spec.storage, spec.storage_health.as_ref());
-        let storage_summary = storage::summary(&spec.storage, spec.storage_health.as_ref());
-        for label in &self.storage_summaries {
-            label.set_label(&storage_summary);
-            label.set_tooltip_text(Some(&storage_summary));
-        }
-        self.ai_usage
-            .update(&spec.ai_usage, spec.ai_usage_health.as_ref());
-        self.ai_usage_summary.set_label(&super::ai_usage::label(
-            &spec.ai_usage,
-            spec.ai_usage_health.as_ref(),
-        ));
-        self.resources_summary.set_label(&format!(
-            "{} / {}",
-            percent_label(spec.cpu_percent),
-            percent_label(spec.memory_percent)
-        ));
-        self.battery_summary_button
-            .set_visible(spec.battery_present);
-        if spec.battery_present {
-            self.battery_summary.set_label(
+        if matches!(page, Overview)
+            && previous.is_none_or(|old| {
+                old.timers != spec.timers
+                    || old.calendar != spec.calendar
+                    || old.clock != spec.clock
+            })
+        {
+            self.time_summary.set_label(
                 &spec
-                    .battery_percent
-                    .map(|percent| format!("{percent}%"))
-                    .unwrap_or_else(|| "--".to_string()),
+                    .timers
+                    .first()
+                    .map(timer_summary)
+                    .or_else(|| spec.calendar.as_ref().map(|event| event.title.clone()))
+                    .unwrap_or_else(|| spec.clock.clone()),
             );
         }
-        self.time_summary.set_label(
-            &spec
-                .timers
-                .first()
-                .map(timer_summary)
-                .or_else(|| spec.calendar.as_ref().map(|event| event.title.clone()))
-                .unwrap_or_else(|| spec.clock.clone()),
-        );
-
-        update_connectivity_page(&self.network_page.connectivity, &spec.network);
-        update_network_traffic(&self.network_page, &spec.network_traffic);
-        update_bluetooth_page(
-            &self.bluetooth_page,
-            &spec.bluetooth_manager,
-            self.timer_sender.clone(),
-        );
-        self.audio_state
-            .set_label(if spec.audio.outputs.is_empty() {
-                "Unavailable"
-            } else if spec.audio.muted {
-                "Muted"
-            } else {
-                "Sound on"
-            });
-        self.audio_detail.set_label(&spec.audio.detail);
-        reconcile_audio_outputs(
-            &self.audio_output_list,
-            &mut self.audio_output_specs.borrow_mut(),
-            &spec.audio.outputs,
-            self.timer_sender.clone(),
-            self.errors.clone(),
-            self.navigation.clone(),
-        );
-
-        update_power_page(&self.power_page, &spec.power_page);
-        self.keyboard_state.set_label(&spec.keyboard.current);
-        self.keyboard_detail.set_label(&spec.keyboard.detail);
-        reconcile_keyboard_layouts(
-            &self.keyboard_layout_list,
-            &mut self.keyboard_layout_specs.borrow_mut(),
-            &spec.keyboard.layouts,
-            self.timer_sender.clone(),
-            self.errors.clone(),
-            self.navigation.clone(),
-        );
-        update_metric(&self.cpu_gauge, spec.cpu_percent);
-        update_metric(&self.memory_gauge, spec.memory_percent);
-
-        update_time_page(&self.time_page, spec);
-        reconcile_timers(
-            &self.time_page.timer_list,
-            &self.time_page.timer_empty,
-            &mut self.timer_widgets.borrow_mut(),
-            &spec.timers,
-            self.timer_sender.clone(),
-            self.errors.clone(),
-            self.navigation.clone(),
-        );
-        self.header_date
-            .set_label(&time::local_date_label(spec.clock_epoch));
-        self.notification_dnd.set_active(spec.notifications.dnd);
-        self.update_notifications(&spec.notifications);
-        let unavailable_page = match self.navigation.page.get() {
-            ControlCenterFocus::Network => !spec.network.available,
-            ControlCenterFocus::Bluetooth => !spec.bluetooth.available,
-            _ => false,
-        };
-        if unavailable_page {
-            self.navigation.navigate(ControlCenterFocus::Overview, true);
+        if matches!(page, Network) && previous.is_none_or(|old| old.network != spec.network) {
+            update_connectivity_page(&self.network_page.connectivity, &spec.network);
+        }
+        if matches!(page, Network)
+            && previous.is_none_or(|old| old.network_traffic != spec.network_traffic)
+        {
+            update_network_traffic(&self.network_page, &spec.network_traffic);
+        }
+        if matches!(page, Bluetooth)
+            && previous.is_none_or(|old| {
+                old.bluetooth_manager != spec.bluetooth_manager || old.bluetooth != spec.bluetooth
+            })
+        {
+            update_bluetooth_page(
+                &self.bluetooth_page,
+                &spec.bluetooth_manager,
+                self.timer_sender.clone(),
+            );
+        }
+        if matches!(page, Audio) && previous.is_none_or(|old| old.audio != spec.audio) {
+            self.audio_state
+                .set_label(if spec.audio.outputs.is_empty() {
+                    "Unavailable"
+                } else if spec.audio.muted {
+                    "Muted"
+                } else {
+                    "Sound on"
+                });
+            self.audio_detail.set_label(&spec.audio.detail);
+            reconcile_audio_outputs(
+                &self.audio_output_list,
+                &mut self.audio_output_specs.borrow_mut(),
+                &spec.audio.outputs,
+                self.timer_sender.clone(),
+                self.errors.clone(),
+                self.navigation.clone(),
+            );
+        }
+        if matches!(page, Power) && previous.is_none_or(|old| old.power_page != spec.power_page) {
+            update_power_page(&self.power_page, &spec.power_page);
+        }
+        if matches!(page, Keyboard) && previous.is_none_or(|old| old.keyboard != spec.keyboard) {
+            self.keyboard_state.set_label(&spec.keyboard.current);
+            self.keyboard_detail.set_label(&spec.keyboard.detail);
+            reconcile_keyboard_layouts(
+                &self.keyboard_layout_list,
+                &mut self.keyboard_layout_specs.borrow_mut(),
+                &spec.keyboard.layouts,
+                self.timer_sender.clone(),
+                self.errors.clone(),
+                self.navigation.clone(),
+            );
+        }
+        if matches!(page, Resources)
+            && previous.is_none_or(|old| {
+                old.cpu_percent != spec.cpu_percent || old.memory_percent != spec.memory_percent
+            })
+        {
+            update_metric(&self.cpu_gauge, spec.cpu_percent);
+            update_metric(&self.memory_gauge, spec.memory_percent);
+        }
+        if matches!(page, Clock)
+            && previous.is_none_or(|old| {
+                old.clock_epoch != spec.clock_epoch
+                    || old.calendar != spec.calendar
+                    || old.calendar_agenda != spec.calendar_agenda
+                    || old.calendar_agenda_error != spec.calendar_agenda_error
+                    || old.timers != spec.timers
+            })
+        {
+            update_time_page(&self.time_page, spec);
+            reconcile_timers(
+                &self.time_page.timer_list,
+                &self.time_page.timer_empty,
+                &mut self.timer_widgets.borrow_mut(),
+                &spec.timers,
+                self.timer_sender.clone(),
+                self.errors.clone(),
+                self.navigation.clone(),
+            );
+        }
+        if previous.is_none_or(|old| old.clock_epoch != spec.clock_epoch) {
+            self.header_date
+                .set_label(&time::local_date_label(spec.clock_epoch));
+        }
+        if page == Notifications
+            && previous.is_none_or(|old| {
+                old.notifications != spec.notifications
+                    || old.clock_epoch / 60 != spec.clock_epoch / 60
+            })
+        {
+            self.notification_dnd.set_active(spec.notifications.dnd);
+            self.update_notifications(&spec.notifications);
         }
         self.suppress_controls.set(false);
     }
@@ -2221,15 +2425,27 @@ impl ControlCenterView {
     }
 
     pub fn update_suggestions(&self, suggestions: &[Suggestion]) {
-        self.suggestion_section.set_visible(!suggestions.is_empty());
         if self.suggestion_specs.borrow().as_slice() == suggestions {
             return;
         }
+        *self.suggestion_specs.borrow_mut() = suggestions.to_vec();
+        self.suggestions_dirty.set(true);
+        if self.is_visible() && self.current_page() == ControlCenterFocus::Overview {
+            self.render_suggestions();
+        }
+    }
+
+    fn render_suggestions(&self) {
+        if !self.suggestions_dirty.replace(false) {
+            return;
+        }
+        let specs = self.suggestion_specs.borrow();
+        let suggestions = specs.as_slice();
+        self.suggestion_section.set_visible(!suggestions.is_empty());
         while let Some(child) = self.suggestion_list.first_child() {
             self.suggestion_list.remove(&child);
         }
         self.suggestion_rows.borrow_mut().clear();
-        *self.suggestion_specs.borrow_mut() = suggestions.to_vec();
         self.suggestion_list.set_visible(!suggestions.is_empty());
 
         for suggestion in suggestions {
@@ -2870,10 +3086,12 @@ fn suggestion_row(
 
     {
         let suggestion = suggestion.clone();
-        let row = row.clone();
+        let row = row.downgrade();
         action.connect_clicked(move |_| match suggestion.action.clone() {
             SuggestionAction::Intent(intent) => {
-                row.add_css_class("is-pending");
+                if let Some(row) = row.upgrade() {
+                    row.add_css_class("is-pending");
+                }
                 let _ = action_sender.send(ActionRequest {
                     origin: format!("suggestion-action|{}", suggestion.id),
                     intent,
@@ -3122,7 +3340,8 @@ fn install_percent_debounce<F>(
         if suppress.get() {
             return;
         }
-        handle.errors.borrow_mut().retry(handle.focus);
+        let page = handle.navigation.page.get();
+        handle.errors.borrow_mut().begin(handle.focus, page);
         handle.navigation.render_error();
         if let Some(source) = pending.borrow_mut().take() {
             source.remove();
@@ -3134,7 +3353,7 @@ fn install_percent_debounce<F>(
         *pending.borrow_mut() = Some(glib::timeout_add_local_once(
             Duration::from_millis(150),
             move || {
-                handle.send(action, intent(percent));
+                handle.send_from(page, action, intent(percent));
                 pending_for_timeout.borrow_mut().take();
             },
         ));
@@ -3502,6 +3721,68 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a GTK display; run separately with --ignored"]
+    fn notification_replacement_cancels_stale_thumbnails_and_refreshes_age() {
+        use super::{NotificationPresentation, NotificationRow};
+        use gtk4::prelude::*;
+        use std::time::{Duration, Instant};
+
+        gtk4::init().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let wide = directory.path().join("wide.png");
+        let square = directory.path().join("square.png");
+        image::DynamicImage::new_rgba8(1440, 1100)
+            .save(&wide)
+            .unwrap();
+        image::DynamicImage::new_rgba8(64, 64)
+            .save(&square)
+            .unwrap();
+        let mut item = crate::Notification {
+            image_path: Some(wide.clone()),
+            received_at: 1_000,
+            summary: "Ready immediately".into(),
+            ..Default::default()
+        };
+        let context = glib::MainContext::default();
+        let presentation = NotificationPresentation::Inbox;
+        let card = NotificationRow::new(&item, None, presentation);
+        assert!(card.overlay.child().is_some());
+        assert!(!card.widget.has_css_class("has-media"));
+        while context.pending() {
+            context.iteration(false);
+        }
+        let previous = card.image_task.borrow().as_ref().unwrap().source().clone();
+        item.image_path = Some(square);
+        card.update(&item, None, presentation);
+        assert!(previous.is_destroyed());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let task = card.image_task.borrow().as_ref().unwrap().source().clone();
+        while !task.is_destroyed() {
+            assert!(Instant::now() < deadline, "thumbnail did not arrive");
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!card.widget.has_css_class("has-media"));
+        let content = card.overlay.child().unwrap();
+        assert!(
+            content
+                .first_child()
+                .unwrap()
+                .has_css_class("notification-main")
+        );
+        card.refresh_age(item.received_at, 1_060);
+        assert_eq!(card.age.borrow().as_ref().unwrap().label(), "1m");
+        assert_eq!(card.overlay.child(), Some(content));
+
+        item.image_path = Some(wide);
+        card.update(&item, None, presentation);
+        let pending = card.image_task.borrow().as_ref().unwrap().source().clone();
+        drop(card);
+        assert!(pending.is_destroyed());
+    }
+
+    #[test]
     fn notification_images_use_avatar_layout_only_for_near_square_shapes() {
         for (width, height) in [(64, 64), (320, 320), (167, 167), (80, 100), (125, 100)] {
             assert_eq!(
@@ -3774,68 +4055,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a GTK display; run separately with --ignored"]
-    fn notification_replacement_cancels_stale_thumbnails_and_refreshes_age() {
-        use super::{NotificationPresentation, NotificationRow};
-        use gtk4::prelude::*;
-        use std::time::{Duration, Instant};
-
-        gtk4::init().unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        let wide = directory.path().join("wide.png");
-        let square = directory.path().join("square.png");
-        image::DynamicImage::new_rgba8(1440, 1100)
-            .save(&wide)
-            .unwrap();
-        image::DynamicImage::new_rgba8(64, 64)
-            .save(&square)
-            .unwrap();
-        let mut item = crate::Notification {
-            image_path: Some(wide.clone()),
-            received_at: 1_000,
-            summary: "Ready immediately".into(),
-            ..Default::default()
-        };
-        let context = glib::MainContext::default();
-        let presentation = NotificationPresentation::Inbox;
-        let card = NotificationRow::new(&item, None, presentation);
-        assert!(card.overlay.child().is_some());
-        assert!(!card.widget.has_css_class("has-media"));
-        while context.pending() {
-            context.iteration(false);
-        }
-        let previous = card.image_task.borrow().as_ref().unwrap().source().clone();
-        item.image_path = Some(square);
-        card.update(&item, None, presentation);
-        assert!(previous.is_destroyed());
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let task = card.image_task.borrow().as_ref().unwrap().source().clone();
-        while !task.is_destroyed() {
-            assert!(Instant::now() < deadline, "thumbnail did not arrive");
-            context.iteration(false);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(!card.widget.has_css_class("has-media"));
-        let content = card.overlay.child().unwrap();
-        assert!(
-            content
-                .first_child()
-                .unwrap()
-                .has_css_class("notification-main")
-        );
-        card.refresh_age(item.received_at, 1_060);
-        assert_eq!(card.age.borrow().as_ref().unwrap().label(), "1m");
-        assert_eq!(card.overlay.child(), Some(content));
-
-        item.image_path = Some(wide);
-        card.update(&item, None, presentation);
-        let pending = card.image_task.borrow().as_ref().unwrap().source().clone();
-        drop(card);
-        assert!(pending.is_destroyed());
-    }
-
-    #[test]
     fn overview_hides_brightness_when_no_real_backlight_is_available() {
         let spec = build_control_center_spec(&BarSnapshot::default());
 
@@ -4029,6 +4248,83 @@ mod tests {
 
         timer.paused = true;
         assert_eq!(timer_action_state(&timer), TimerActionState::Resume);
+    }
+
+    #[test]
+    fn overview_actions_keep_feedback_on_both_pages() {
+        for focus in [
+            ControlCenterFocus::Network,
+            ControlCenterFocus::Audio,
+            ControlCenterFocus::Power,
+            ControlCenterFocus::Bluetooth,
+        ] {
+            let mut errors = ControlCenterErrors::default();
+            errors.begin(focus, ControlCenterFocus::Overview);
+            errors.record_failure(focus, "Adapter unavailable");
+            assert!(
+                errors
+                    .feedback(ControlCenterFocus::Overview)
+                    .unwrap()
+                    .contains(focus.title())
+            );
+            assert_eq!(
+                errors.feedback(focus).as_deref(),
+                Some("Adapter unavailable")
+            );
+            errors.begin(focus, focus);
+            assert!(errors.feedback(ControlCenterFocus::Overview).is_none());
+            errors.record_failure(focus, "Detail only");
+            assert!(errors.feedback(ControlCenterFocus::Overview).is_none());
+            errors.close();
+            assert!(errors.feedback(focus).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run separately with --ignored"]
+    fn cancel_forget_restores_the_original_controls_without_an_event() {
+        use gtk4::prelude::*;
+        gtk4::init().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let device = super::BluetoothDeviceControlSpec {
+            paired: true,
+            connected: false,
+            address: "42".into(),
+            name: "Keyboard".into(),
+            icon_name: "input-keyboard-symbolic".into(),
+            detail: "Paired".into(),
+            operation: None,
+            error: None,
+        };
+        let row = super::connectivity::bluetooth_device_row(&device, sender);
+        let window = gtk4::Window::new();
+        window.set_child(Some(&row));
+        window.present();
+        let forget = row
+            .last_child()
+            .unwrap()
+            .downcast::<gtk4::Button>()
+            .unwrap();
+        for _ in 0..2 {
+            forget.emit_clicked();
+            let cancel = row
+                .last_child()
+                .unwrap()
+                .prev_sibling()
+                .unwrap()
+                .downcast::<gtk4::Button>()
+                .unwrap();
+            assert_eq!(cancel.label().as_deref(), Some("Cancel"));
+            cancel.emit_clicked();
+            assert_eq!(
+                row.last_child().unwrap(),
+                forget.clone().upcast::<gtk4::Widget>()
+            );
+            assert!(row.is_visible());
+            assert!(!row.has_css_class("confirming"));
+            assert!(receiver.try_recv().is_err());
+        }
+        window.close();
     }
 
     #[test]

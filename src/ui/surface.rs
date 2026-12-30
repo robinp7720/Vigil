@@ -14,8 +14,9 @@ use gtk4_layer_shell::{Edge, Layer, LayerShell};
 use crate::{
     ActionCompletion, ActionIntent, ActionRequest, AmbientMotion, AppConfig, BarSnapshot,
     CalendarMonthRequest, ContextCard, ContextTier, DesktopContext, Direction, Dismissals,
-    MediaControlAction, MotionStyle, Notification, NotificationControl, OutputRole, Suggestion,
-    SuggestionAction, SuggestionEngine, SuggestionSource, WorkspaceState, select_context,
+    MediaControlAction, ModuleName, MotionStyle, Notification, NotificationControl, OutputRole,
+    Suggestion, SuggestionAction, SuggestionEngine, SuggestionSource, WorkspaceState,
+    select_context,
 };
 
 use super::context_card::{
@@ -46,6 +47,7 @@ const CENTER_TEXT_MAX_CHARS: i32 = 56;
 pub struct SurfaceSpec {
     pub output_name: String,
     pub role: OutputRole,
+    pub modules: Vec<ModuleName>,
     pub workspaces: Vec<WorkspaceButtonSpec>,
     pub title: TitleSpec,
     pub context: Option<ContextSpec>,
@@ -156,6 +158,7 @@ pub struct RenderPlan {
     pub context: bool,
     pub warning: bool,
     pub system: bool,
+    pub control_center: bool,
     pub clock: bool,
     pub suggestions: bool,
     pub motion: bool,
@@ -170,16 +173,21 @@ impl RenderPlan {
                 context: true,
                 warning: true,
                 system: true,
+                control_center: true,
                 clock: true,
                 suggestions: true,
                 motion: true,
             },
             Some(previous) => Self {
-                workspaces: previous.workspaces != next.workspaces,
+                workspaces: previous.modules != next.modules
+                    || previous.workspaces != next.workspaces,
                 title: previous.title != next.title,
                 context: previous.context != next.context || previous.suggestion != next.suggestion,
                 warning: previous.warning != next.warning,
-                system: previous.system != next.system,
+                system: previous.system.as_ref().map(SystemCluster::modules)
+                    != next.system.as_ref().map(SystemCluster::modules),
+                control_center: previous.system.as_ref().map(SystemCluster::control_center)
+                    != next.system.as_ref().map(SystemCluster::control_center),
                 clock: previous.clock_label != next.clock_label,
                 suggestions: previous.control_suggestions != next.control_suggestions,
                 motion: previous.motion_style != next.motion_style
@@ -203,38 +211,75 @@ fn surface_specs_with_suggestions(
     dismissals: &Dismissals,
     suggestions: &[Suggestion],
 ) -> Vec<SurfaceSpec> {
-    let Some(primary_output) = select_primary_output(snapshot, config) else {
+    surface_specs_on(
+        snapshot,
+        config,
+        dismissals,
+        suggestions,
+        select_primary_output(snapshot, config),
+        |_| true,
+    )
+}
+
+fn surface_specs_on(
+    snapshot: &BarSnapshot,
+    config: &AppConfig,
+    dismissals: &Dismissals,
+    suggestions: &[Suggestion],
+    primary_output: Option<String>,
+    connected: impl Fn(&str) -> bool,
+) -> Vec<SurfaceSpec> {
+    let Some(primary_output) = primary_output else {
         return Vec::new();
     };
 
     let groups = window_groups(snapshot);
     let now_epoch = snapshot.system.clock.epoch_seconds;
     let selected_context = select_context(snapshot, now_epoch, &config.thresholds, dismissals);
-    let primary_context = selected_context.as_ref().map(|card| {
-        let presentation = context_presentation(card, now_epoch);
-        ContextSpec {
-            card: card.clone(),
-            icon_name: presentation.icon_name,
-            text: presentation.text,
-            tier: presentation.tier,
-            now_epoch,
-            critical_snooze_seconds: config.thresholds.critical_snooze_seconds,
-        }
-    });
+    let show_context = config.modules.full.contains(&ModuleName::Context);
+    let primary_context = selected_context
+        .as_ref()
+        .filter(|card| {
+            show_context
+                || (config.modules.full.contains(&ModuleName::CriticalWarning)
+                    && context_tier(card) == ContextTier::Critical)
+        })
+        .map(|card| {
+            let presentation = context_presentation(card, now_epoch);
+            ContextSpec {
+                card: card.clone(),
+                icon_name: presentation.icon_name,
+                text: presentation.text,
+                tier: presentation.tier,
+                now_epoch,
+                critical_snooze_seconds: config.thresholds.critical_snooze_seconds,
+            }
+        });
     let reduced_warning = selected_context
         .as_ref()
-        .filter(|card| context_tier(card) == ContextTier::Critical)
+        .filter(|card| {
+            config
+                .modules
+                .reduced
+                .contains(&ModuleName::CriticalWarning)
+                && context_tier(card) == ContextTier::Critical
+        })
         .map(|card| WarningSpec {
             text: warning_text(card),
             tier: ContextTier::Critical,
         });
-    let primary_suggestion = bar_suggestion(selected_context.as_ref(), suggestions);
+    let primary_suggestion = if show_context {
+        bar_suggestion(selected_context.as_ref(), suggestions)
+    } else {
+        None
+    };
     let mut specs = Vec::with_capacity(snapshot.outputs.len());
 
     if let Some(output) = snapshot.outputs.get(&primary_output) {
         specs.push(spec_for_output(
             output,
             OutputRole::Primary,
+            &config.modules.full,
             SurfaceContent {
                 system: Some(build_system_cluster(snapshot, config)),
                 clock_label: snapshot.system.clock.label.clone(),
@@ -250,13 +295,14 @@ fn surface_specs_with_suggestions(
     }
 
     for (output_name, output) in &snapshot.outputs {
-        if *output_name == primary_output {
+        if *output_name == primary_output || !connected(output_name) {
             continue;
         }
 
         specs.push(spec_for_output(
             output,
             OutputRole::Reduced,
+            &config.modules.reduced,
             SurfaceContent {
                 system: None,
                 clock_label: snapshot.system.clock.label.clone(),
@@ -289,14 +335,17 @@ struct SurfaceContent {
 fn spec_for_output(
     output: &crate::OutputState,
     role: OutputRole,
+    modules: &[ModuleName],
     content: SurfaceContent,
 ) -> SurfaceSpec {
     SurfaceSpec {
         output_name: output.name.clone(),
         role,
+        modules: modules.to_vec(),
         workspaces: output
             .workspaces
             .iter()
+            .filter(|_| modules.contains(&ModuleName::Workspaces))
             .map(workspace_button_spec)
             .collect(),
         title: TitleSpec {
@@ -693,17 +742,22 @@ impl SurfaceRegistry {
             snapshot.system.clock.epoch_seconds,
             &self.dismissals.borrow(),
         );
-        let desired_specs = surface_specs_with_suggestions(
+        let Some(display) = gdk::Display::default() else {
+            return;
+        };
+        let monitors = monitors_by_connector(&display);
+        let connected = |name: &str| monitors.contains_key(name);
+        let current = self.surfaces.iter().find_map(|(name, surface)| {
+            matches!(surface, SurfaceHandle::Primary(_)).then_some(name.as_str())
+        });
+        let desired_specs = surface_specs_on(
             snapshot,
             config,
             &self.dismissals.borrow(),
             &suggestions,
+            super::wm::select_connected_primary(snapshot, config, current, connected),
+            connected,
         );
-        let Some(display) = gdk::Display::default() else {
-            return;
-        };
-
-        let monitors = monitors_by_connector(&display);
         self.reconcile_toasts(application, snapshot, &monitors);
         let desired_connectors = desired_specs
             .iter()
@@ -723,15 +777,25 @@ impl SurfaceRegistry {
             }
         }
 
+        // The primary spec comes first. Secondary clocks only keep a weak
+        // reference, refreshed after a role swap or a hotplug.
+        let mut center = Weak::new();
         for spec in desired_specs {
             let Some(monitor) = monitors.get(&spec.output_name) else {
                 continue;
             };
 
-            let recreate = self
-                .surfaces
-                .get(&spec.output_name)
-                .is_some_and(|surface| surface.role() != spec.role);
+            let recreate = self.surfaces.get(&spec.output_name).is_some_and(|surface| {
+                surface.role() != spec.role
+                    || match surface {
+                        SurfaceHandle::Primary(view) => {
+                            view.window.monitor().as_ref() != Some(monitor)
+                        }
+                        SurfaceHandle::Reduced(view) => {
+                            view.window.monitor().as_ref() != Some(monitor)
+                        }
+                    }
+            });
 
             if recreate && let Some(surface) = self.surfaces.remove(&spec.output_name) {
                 surface.close();
@@ -755,6 +819,23 @@ impl SurfaceRegistry {
                     );
                     self.surfaces.insert(spec.output_name.clone(), surface);
                 }
+            }
+            match &self.surfaces[&spec.output_name] {
+                SurfaceHandle::Primary(view) => {
+                    center = Rc::downgrade(&view.control_center);
+                    if view.control_center.is_visible()
+                        && view
+                            .control_center
+                            .window()
+                            .monitor()
+                            .and_then(|m| m.connector())
+                            .is_none_or(|name| !connected(&name))
+                    {
+                        view.control_center.dismiss_now();
+                        view.control_center.set_monitor(monitor);
+                    }
+                }
+                SurfaceHandle::Reduced(view) => *view.center.borrow_mut() = center.clone(),
             }
         }
     }
@@ -1286,7 +1367,7 @@ impl PrimarySurface {
         system_box.append(&system_items);
 
         let initial_system = spec.system.as_ref().expect("primary system spec");
-        let control_center = Rc::new(ControlCenterView::new_with_waker(
+        let control_center = ControlCenterView::new_with_waker(
             application,
             monitor,
             &spec.output_name,
@@ -1298,7 +1379,7 @@ impl PrimarySurface {
             suggestions.clone(),
             context_dirty.clone(),
             notification_control.clone(),
-        ));
+        );
         register_control_window(
             "control-center",
             control_center.clone(),
@@ -1335,6 +1416,9 @@ impl PrimarySurface {
                         });
                     }
                     SuggestionAction::OpenControlCenter(context) => {
+                        if !focus_on_monitor(&control_center, button, context.into()) {
+                            return;
+                        }
                         control_center.show_page(context.into());
                         control_center.present_from(widget_monitor_rect(button));
                     }
@@ -1446,6 +1530,11 @@ impl PrimarySurface {
         }
 
         if plan.workspaces {
+            self.workspaces
+                .widget()
+                .set_visible(spec.modules.contains(&ModuleName::Workspaces));
+            self.app_label
+                .set_visible(spec.modules.contains(&ModuleName::FocusedApp));
             self.workspaces.render(&spec.workspaces);
         }
         if plan.title {
@@ -1457,6 +1546,11 @@ impl PrimarySurface {
             && let Some(system) = spec.system.as_ref()
         {
             self.render_system_modules(system);
+        }
+        if plan.control_center
+            && let Some(system) = spec.system.as_ref()
+        {
+            self.control_center.update(system.control_center());
         }
         if plan.suggestions {
             self.control_center
@@ -1532,6 +1626,16 @@ impl PrimarySurface {
             }
         }
 
+        if plan.workspaces || plan.context {
+            self.center_slot.set_visible(
+                spec.modules.contains(&ModuleName::FocusedTitle)
+                    || spec.context.is_some()
+                    || spec.suggestion.is_some(),
+            );
+        }
+        if plan.system {
+            self.system_box.set_visible(!self.status_buttons.is_empty());
+        }
         self.current_spec = Some(spec.clone());
     }
 
@@ -1565,12 +1669,10 @@ impl PrimarySurface {
 
     fn close(self) {
         destroy_popovers(&self.popover_registry);
-        self.window.close();
+        self.window.destroy();
     }
 
     fn render_system_modules(&mut self, system: &SystemCluster) {
-        self.control_center.update(system.control_center());
-
         let new_order: Vec<SystemModuleId> = system
             .modules()
             .iter()
@@ -1581,7 +1683,14 @@ impl PrimarySurface {
             return;
         }
 
-        for module in system.modules() {
+        let previous = self
+            .current_spec
+            .as_ref()
+            .and_then(|spec| spec.system.as_ref());
+        for (index, module) in system.modules().iter().enumerate() {
+            if previous.and_then(|system| system.modules().get(index)) == Some(module) {
+                continue;
+            }
             if let Some(status_button) = self.status_buttons.get_mut(&module.button.id) {
                 status_button.update(&module.button);
             }
@@ -1634,6 +1743,10 @@ impl PrimarySurface {
 }
 
 pub struct ReducedSurface {
+    center: Rc<RefCell<Weak<ControlCenterView>>>,
+    clock_button: gtk::Button,
+    title_button: gtk::Button,
+    status: gtk::Box,
     window: gtk::ApplicationWindow,
     workspaces: WorkspaceStrip,
     app_label: gtk::Label,
@@ -1718,10 +1831,29 @@ impl ReducedSurface {
 
         let clock_label = gtk::Label::new(None);
         clock_label.add_css_class("clock-chip");
+        let clock_button = gtk::Button::new();
+        clock_button.add_css_class("system-module");
+        clock_button.set_has_frame(false);
+        clock_button.set_child(Some(&clock_label));
+        clock_button.set_tooltip_text(Some("Open calendar and timers"));
+        let center = Rc::new(RefCell::new(Weak::<ControlCenterView>::new()));
+        let target = center.clone();
+        let coordinator = popover_coordinator.clone();
+        let registry = popover_registry.clone();
+        clock_button.connect_clicked(move |button| {
+            let Some(view) = target.borrow().upgrade() else {
+                return;
+            };
+            popdown_active_popover(&coordinator, &registry);
+            if focus_on_monitor(&view, button, ControlCenterFocus::Clock) {
+                view.show_page(ControlCenterFocus::Clock);
+                view.present_from(widget_monitor_rect(button));
+            }
+        });
 
         left.append(&title_button);
         right.append(&warning_label);
-        right.append(&clock_label);
+        right.append(&clock_button);
         root.attach(&left, 0, 0, 1, 1);
         root.attach(&right, 1, 0, 1, 1);
 
@@ -1737,6 +1869,10 @@ impl ReducedSurface {
             title_label,
             title_groups,
             warning_label,
+            center,
+            clock_button,
+            title_button,
+            status: right,
             clock_label,
             popover_registry,
             current_spec: None,
@@ -1752,12 +1888,24 @@ impl ReducedSurface {
         }
 
         if plan.workspaces {
+            self.workspaces
+                .widget()
+                .set_visible(spec.modules.contains(&ModuleName::Workspaces));
+            self.app_label
+                .set_visible(spec.modules.contains(&ModuleName::FocusedApp));
             self.workspaces.render(&spec.workspaces);
         }
         if plan.title {
             self.app_label.set_label(&spec.title.app);
             self.title_label.set_label(&spec.title.text);
             *self.title_groups.borrow_mut() = spec.title.window_groups.clone();
+        }
+        if plan.workspaces || plan.warning {
+            self.title_button
+                .set_visible(spec.modules.contains(&ModuleName::FocusedTitle));
+            let clock = spec.modules.contains(&ModuleName::Clock);
+            self.clock_button.set_visible(clock);
+            self.status.set_visible(clock || spec.warning.is_some());
         }
         if plan.clock {
             self.clock_label.set_label(&spec.clock_label);
@@ -1783,7 +1931,7 @@ impl ReducedSurface {
 
     fn close(self) {
         destroy_popovers(&self.popover_registry);
-        self.window.close();
+        self.window.destroy();
     }
 }
 
@@ -2062,7 +2210,6 @@ impl WorkspaceButtonView {
         button.set_size_request(WORKSPACE_BUTTON_MIN_WIDTH, WORKSPACE_BUTTON_MIN_HEIGHT);
         button.set_has_frame(spec.active || spec.urgent);
         let workspace_id = spec.id.clone();
-        button.set_tooltip_text(Some(&format!("Switch to workspace {}", spec.label)));
         button.connect_clicked(move |_| {
             let _ = action_sender.send(ActionRequest {
                 origin: format!("workspace:{output_name}:{workspace_id}"),
@@ -2122,6 +2269,8 @@ impl WorkspaceButtonView {
 
     fn update(&mut self, spec: &WorkspaceButtonSpec) {
         self.button.set_label(&spec.label);
+        self.button
+            .set_tooltip_text(Some(&format!("Switch to workspace {}", spec.label)));
         update_state_class(&self.button, "active", spec.active);
         update_state_class(&self.button, "urgent", spec.urgent);
         self.button.set_has_frame(spec.active || spec.urgent);
@@ -2264,13 +2413,22 @@ fn install_context_interactions(
     // The icon and label target the row. Inline buttons handle their own clicks.
     primary.set_propagation_phase(gtk::PropagationPhase::Target);
     let context_for_primary = current_context.clone();
-    let context_row_for_origin = context_row.clone();
-    primary.connect_pressed(move |_, _, _, _| {
+    primary.connect_pressed(move |gesture, _, _, _| {
+        let Some(context_row_for_origin) = gesture.widget() else {
+            return;
+        };
         let Some(context) = context_for_primary.borrow().clone() else {
             return;
         };
         match context_action(&context.card) {
             Some(ContextAction::OpenControlCenter(desktop_context)) => {
+                if !focus_on_monitor(
+                    &control_center,
+                    &context_row_for_origin,
+                    desktop_context.into(),
+                ) {
+                    return;
+                }
                 control_center.show_page(desktop_context.into());
                 show_managed_window(
                     "control-center",
@@ -2351,7 +2509,7 @@ fn rebuild_window_popover(
             let output = item.output_name.clone();
             let window_id = item.window_id.clone();
             let origin = format!("window-popover:{origin_output}:{window_id}");
-            let popover = popover.clone();
+            let popover = popover.downgrade();
             button.connect_clicked(move |_| {
                 let _ = sender.send(ActionRequest {
                     origin: origin.clone(),
@@ -2360,7 +2518,9 @@ fn rebuild_window_popover(
                         window_id: window_id.clone(),
                     },
                 });
-                popover.popdown();
+                if let Some(popover) = popover.upgrade() {
+                    popover.popdown();
+                }
             });
             column.append(&button);
         }
@@ -2402,6 +2562,10 @@ fn apply_context_motion_classes(widget: &impl IsA<gtk::Widget>, card: &ContextCa
         } => widget.add_css_class("is-playing"),
         ContextCard::Timer {
             completed: true, ..
+        }
+        | ContextCard::Activity {
+            status: crate::ActivityStatus::Succeeded | crate::ActivityStatus::Failed,
+            ..
         } => widget.add_css_class("is-complete"),
         _ => {}
     }
@@ -2445,12 +2609,14 @@ fn flash_class(widget: &impl IsA<gtk::Widget>, class_name: &str, duration_ms: u6
     if !animations_enabled() {
         return;
     }
-    let widget = widget.clone().upcast::<gtk::Widget>();
     let class_name = class_name.to_string();
     widget.remove_css_class(&class_name);
     widget.add_css_class(&class_name);
+    let widget = widget.as_ref().downgrade();
     glib::timeout_add_local_once(std::time::Duration::from_millis(duration_ms), move || {
-        widget.remove_css_class(&class_name);
+        if let Some(widget) = widget.upgrade() {
+            widget.remove_css_class(&class_name);
+        }
     });
 }
 
@@ -2481,21 +2647,37 @@ struct StatusButtonView {
 
 impl StatusButtonView {
     fn update(&mut self, spec: &SystemButtonSpec) {
-        let changed = self.icon.icon_name().as_deref() != Some(spec.icon_name.as_str())
-            || ((self.label.is_visible() || spec.label.is_some())
+        let icon_changed = self.icon.icon_name().as_deref() != Some(spec.icon_name.as_str());
+        // Routine CPU/RAM samples should not flash the whole status cluster.
+        let changed = icon_changed
+            || self.classes != spec.classes
+            || (spec.id != SystemModuleId::Resources
+                && (self.label.is_visible() || spec.label.is_some())
                 && spec.label.as_deref() != Some(self.label.label().as_str()));
         self.button.set_tooltip_text(Some(&spec.tooltip));
         self.button
             .update_property(&[gtk::accessible::Property::Label(&spec.tooltip)]);
-        for class_name in std::mem::take(&mut self.classes) {
-            self.button.remove_css_class(&class_name);
+        if self.classes != spec.classes {
+            for name in self
+                .classes
+                .iter()
+                .filter(|name| !spec.classes.contains(name))
+            {
+                self.button.remove_css_class(name);
+            }
+            for name in spec
+                .classes
+                .iter()
+                .filter(|name| !self.classes.contains(name))
+            {
+                self.button.add_css_class(name);
+            }
+            self.classes.clone_from(&spec.classes);
         }
-        for class_name in &spec.classes {
-            self.button.add_css_class(class_name);
-        }
-        self.classes = spec.classes.clone();
         self.secondary_action.replace(spec.secondary_action.clone());
-        self.icon.set_icon_name(Some(&spec.icon_name));
+        if icon_changed {
+            self.icon.set_icon_name(Some(&spec.icon_name));
+        }
         if let Some(text) = spec.label.as_deref() {
             self.label.set_label(text);
             self.label.set_visible(true);
@@ -2525,6 +2707,28 @@ fn set_context_accessibility(widget: &gtk::Box, label: &str) {
     widget.update_property(&[gtk::accessible::Property::Label(label)]);
 }
 
+fn focus_on_monitor(
+    view: &ControlCenterView,
+    widget: &impl IsA<gtk::Widget>,
+    focus: ControlCenterFocus,
+) -> bool {
+    if let Some(monitor) = widget
+        .root()
+        .and_downcast::<gtk::Window>()
+        .and_then(|w| w.monitor())
+    {
+        if view.is_visible()
+            && view.window().monitor().as_ref() == Some(&monitor)
+            && view.current_page() == focus
+        {
+            view.dismiss();
+            return false;
+        }
+        view.set_monitor(&monitor);
+    }
+    true
+}
+
 fn build_status_button(
     button_spec: &SystemButtonSpec,
     action_sender: &Sender<ActionRequest>,
@@ -2546,15 +2750,8 @@ fn build_status_button(
     let focus = control_focus(button_spec.id);
     let center_for_click = control_center.clone();
     button.connect_clicked(move |button| {
-        if center_for_click.is_visible() && center_for_click.current_page() == focus {
-            center_for_click.dismiss();
+        if !focus_on_monitor(&center_for_click, button, focus) {
             return;
-        }
-        if !center_for_click.is_visible()
-            && let Some(window) = button.root().and_downcast::<gtk::Window>()
-            && let Some(monitor) = window.monitor()
-        {
-            center_for_click.set_monitor(&monitor);
         }
         center_for_click.show_page(focus);
         show_managed_window(
@@ -3363,10 +3560,67 @@ mod tests {
     }
 
     #[test]
+    fn history_only_changes_update_the_model_without_repainting_buttons() {
+        let mut state = snapshot([output("DP-5", &[], None, false)]);
+        let config = AppConfig::default();
+        let specs =
+            |state: &BarSnapshot| surface_specs(state, &config, &Dismissals::default()).remove(0);
+        let mut previous = specs(&state);
+        for sample in 0..60 {
+            state.system.network.download_history.push(sample);
+            let next = specs(&state);
+            assert_eq!(
+                RenderPlan::between(Some(&previous), &next),
+                RenderPlan {
+                    control_center: true,
+                    ..Default::default()
+                }
+            );
+            previous = next;
+        }
+    }
+
+    #[test]
+    fn reloading_modules_affects_both_roles() {
+        let mut state = snapshot([
+            output(
+                "DP-5",
+                &[workspace("1", "1", "DP-5", true, false)],
+                None,
+                false,
+            ),
+            output(
+                "DP-4",
+                &[workspace("2", "2", "DP-4", true, false)],
+                None,
+                false,
+            ),
+        ]);
+        state.system.timers.push(crate::TimerState {
+            id: "tea".into(),
+            completed: true,
+            ..Default::default()
+        });
+        let mut config = AppConfig::default();
+        let before = surface_specs(&state, &config, &Dismissals::default());
+        assert!(before[0].context.is_some() && before[1].warning.is_some());
+        config.modules.full.clear();
+        config.modules.reduced = vec![crate::ModuleName::FocusedApp];
+        let after = surface_specs(&state, &config, &Dismissals::default());
+        assert!(after[0].context.is_none() && after[1].warning.is_none());
+        assert!(after[0].system.as_ref().unwrap().modules().is_empty());
+        for i in 0..2 {
+            assert!(after[i].workspaces.is_empty());
+            assert!(RenderPlan::between(Some(&before[i]), &after[i]).workspaces);
+        }
+    }
+
+    #[test]
     fn render_plan_skips_workspace_rebuilds_for_clock_only_changes() {
         let previous = SurfaceSpec {
             output_name: "DP-5".to_string(),
             role: OutputRole::Primary,
+            modules: AppConfig::default().modules.full,
             workspaces: vec![super::WorkspaceButtonSpec {
                 id: "1".to_string(),
                 label: "1".to_string(),

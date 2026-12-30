@@ -871,3 +871,67 @@ pub(super) fn timer_summary(timer: &TimerControlSpec) -> String {
         format!("{minutes}:{seconds:02}{suffix}")
     }
 }
+
+#[test]
+#[ignore = "requires a GTK display; run separately with --ignored"]
+fn calendar_requests_follow_visibility_and_release_child_widgets() {
+    gtk::init().unwrap();
+    let errors = Rc::new(RefCell::new(ControlCenterErrors::default()));
+    let navigation = NavigationUi {
+        page: Rc::new(Cell::new(ControlCenterFocus::Clock)),
+        widgets: Default::default(),
+        errors: errors.clone(),
+        pending: Default::default(),
+        page_changed: Default::default(),
+        return_origin: Default::default(),
+    };
+    let (actions, _events) = std::sync::mpsc::channel();
+    let (sender, requests) = std::sync::mpsc::channel();
+    let spec = build_control_center_spec(&BarSnapshot::default());
+    let page = build_time_page(&spec, actions, errors, navigation, Some(sender));
+    let calendar = page.calendar.downgrade();
+    let stack = page.view_stack.downgrade();
+    let weak = Rc::downgrade(&page);
+    page.view_stack
+        .set_transition_type(gtk::StackTransitionType::None);
+    let window = gtk::Window::new();
+    window.set_child(Some(&page.root));
+    let drain = || {
+        let context = glib::MainContext::default();
+        while context.pending() {
+            context.iteration(false);
+        }
+    };
+    reset_time_page(&page);
+    drain();
+    assert!(requests.try_recv().is_err());
+    window.present();
+    reset_time_page(&page);
+    drain();
+    let (year, month) = displayed_month(&page.calendar);
+    assert_eq!(
+        requests.try_recv().unwrap(),
+        Some(CalendarMonthRequest { year, month })
+    );
+    reset_time_page(&page);
+    drain();
+    assert!(requests.try_recv().is_err());
+    page.view_stack.set_visible_child_name("timers");
+    drain();
+    assert_eq!(requests.try_recv().unwrap(), None);
+    page.view_stack.set_visible_child_name("calendar");
+    drain();
+    assert_eq!(
+        requests.try_recv().unwrap(),
+        Some(CalendarMonthRequest { year, month })
+    );
+    window.close();
+    drop(window);
+    drop(page);
+    drain();
+    assert_eq!(requests.try_recv().unwrap(), None);
+    assert!(requests.try_recv().is_err());
+    assert!(weak.upgrade().is_none());
+    assert!(calendar.upgrade().is_none());
+    assert!(stack.upgrade().is_none());
+}

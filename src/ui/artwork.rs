@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -34,9 +34,12 @@ pub fn prefer_artwork_candidate(best_pixels: u64, candidate_pixels: u64) -> bool
     candidate_pixels > best_pixels
 }
 
-pub fn spawn_artwork_loader() -> (Sender<ArtworkRequest>, Receiver<ArtworkResult>) {
+pub fn spawn_artwork_loader() -> (
+    Sender<ArtworkRequest>,
+    async_channel::Receiver<ArtworkResult>,
+) {
     let (request_tx, request_rx) = mpsc::channel::<ArtworkRequest>();
-    let (result_tx, result_rx) = mpsc::channel();
+    let (result_tx, result_rx) = async_channel::bounded(2);
     let cache_root = dirs::cache_dir().map(|root| root.join("vigil/artwork"));
 
     thread::spawn(move || {
@@ -62,7 +65,7 @@ pub fn spawn_artwork_loader() -> (Sender<ArtworkRequest>, Receiver<ArtworkResult
             .map_err(|error| error.to_string());
 
             if result_tx
-                .send(ArtworkResult {
+                .send_blocking(ArtworkResult {
                     uri: request.uri,
                     generation: request.generation,
                     bytes: result,

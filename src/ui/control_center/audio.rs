@@ -68,6 +68,14 @@ pub(super) struct ArtworkController {
     pub(super) pending: Rc<RefCell<Option<glib::SourceId>>>,
 }
 
+impl Drop for ArtworkController {
+    fn drop(&mut self) {
+        if let Some(source) = self.pending.borrow_mut().take() {
+            source.remove();
+        }
+    }
+}
+
 impl ArtworkController {
     pub(super) fn new(window: &gtk::ApplicationWindow, widgets: &[MediaWidgets]) -> Self {
         let (request_tx, result_rx) = spawn_artwork_loader();
@@ -80,12 +88,11 @@ impl ArtworkController {
         let widgets_for_poll = widgets.to_vec();
         let window = window.downgrade();
 
-        glib::timeout_add_local(Duration::from_millis(100), move || {
-            if window.upgrade().is_none() {
-                return glib::ControlFlow::Break;
-            }
-
-            while let Ok(result) = result_rx.try_recv() {
+        glib::MainContext::default().spawn_local(async move {
+            while let Ok(result) = result_rx.recv().await {
+                if window.upgrade().is_none() {
+                    break;
+                }
                 if !result_is_current(generation_for_poll.get(), result.generation) {
                     continue;
                 }
@@ -124,8 +131,6 @@ impl ArtworkController {
                     }
                 }
             }
-
-            glib::ControlFlow::Continue
         });
 
         Self {

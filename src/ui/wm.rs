@@ -19,20 +19,34 @@ pub struct WindowMenuItemSpec {
 
 /// Pick the output that hosts the full bar.
 ///
-/// The configured primary wins only while it actually exists; otherwise the
-/// first output is used. Falling back to the focused output is deliberately
-/// avoided: focus follows the mouse, so the primary/reduced roles would swap
-/// every time the cursor crosses a monitor and the bars would visibly jump.
+/// Prefer the configured connector. During hotplug retain a surviving
+/// fallback so pointer movement cannot shuttle the whole bar between outputs.
 pub fn select_primary_output(snapshot: &BarSnapshot, config: &AppConfig) -> Option<String> {
-    if let Some(primary_output) = config
-        .primary_output
-        .as_ref()
-        .filter(|name| snapshot.outputs.contains_key(name.as_str()))
-    {
-        return Some(primary_output.clone());
-    }
+    select_connected_primary(snapshot, config, None, |_| true)
+}
 
-    snapshot.outputs.keys().next().cloned()
+pub(super) fn select_connected_primary(
+    snapshot: &BarSnapshot,
+    config: &AppConfig,
+    current: Option<&str>,
+    connected: impl Fn(&str) -> bool,
+) -> Option<String> {
+    [
+        config.primary_output.as_deref(),
+        current,
+        snapshot.focused_output.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|name| snapshot.outputs.contains_key(*name) && connected(name))
+    .or_else(|| {
+        snapshot
+            .outputs
+            .keys()
+            .find(|name| connected(name))
+            .map(String::as_str)
+    })
+    .map(str::to_owned)
 }
 
 pub fn title_for_output(output: &OutputState) -> String {
@@ -172,7 +186,7 @@ mod tests {
     use super::{select_primary_output, window_groups};
 
     #[test]
-    fn primary_output_ignores_focus_and_missing_pins() {
+    fn primary_output_uses_connected_pin_or_a_stable_fallback() {
         let snapshot = BarSnapshot {
             outputs: [
                 ("DP-2".to_string(), OutputState::default()),
@@ -193,8 +207,21 @@ mod tests {
             Some("DP-3")
         );
 
+        let connected = |name: &str| name != "DP-3";
+        assert_eq!(
+            super::select_connected_primary(&snapshot, &config, Some("DP-3"), connected).as_deref(),
+            Some("DP-2")
+        );
+        assert_eq!(
+            super::select_connected_primary(&snapshot, &config, None, |_| false),
+            None
+        );
         // A stale pin must not make the full bar follow the mouse.
         config.primary_output = Some("DP-5".to_string());
+        assert_eq!(
+            super::select_connected_primary(&snapshot, &config, Some("DP-3"), |_| true).as_deref(),
+            Some("DP-3")
+        );
         assert_eq!(
             select_primary_output(&snapshot, &config),
             Some("DP-2".to_string())

@@ -405,7 +405,13 @@ fn power_button(snapshot: &BarSnapshot, config: &AppConfig) -> SystemButtonSpec 
         id: SystemModuleId::Power,
         icon_name: icon_name.to_string(),
         label,
-        tooltip: with_health_note(power_tooltip(snapshot), health),
+        tooltip: with_health_note(
+            format!(
+                "{}\nScroll to switch power profiles",
+                power_tooltip(snapshot)
+            ),
+            health,
+        ),
         classes,
         secondary_action: None,
     }
@@ -423,7 +429,13 @@ fn clock_button(snapshot: &BarSnapshot) -> SystemButtonSpec {
         id: SystemModuleId::Clock,
         icon_name: "preferences-system-time-symbolic".to_string(),
         label: Some(snapshot.system.clock.label.clone()),
-        tooltip: with_health_note(format!("Clock: {}", snapshot.system.clock.label), health),
+        tooltip: with_health_note(
+            format!(
+                "Clock: {}\nOpen calendar and timers",
+                snapshot.system.clock.label
+            ),
+            health,
+        ),
         classes,
         secondary_action: None,
     }
@@ -447,9 +459,15 @@ fn notification_button(snapshot: &BarSnapshot) -> SystemButtonSpec {
         },
         label: (state.unread_count > 0).then(|| state.unread_count.to_string()),
         tooltip: if state.dnd {
-            format!("Do Not Disturb · {} unread", state.unread_count)
+            format!(
+                "Do Not Disturb · {} unread\nRight-click to toggle Do Not Disturb",
+                state.unread_count
+            )
         } else {
-            format!("Notifications · {} unread", state.unread_count)
+            format!(
+                "Notifications · {} unread\nRight-click to toggle Do Not Disturb",
+                state.unread_count
+            )
         },
         classes,
         secondary_action: None,
@@ -534,6 +552,7 @@ fn audio_tooltip(snapshot: &BarSnapshot, carries_bluetooth: bool) -> String {
 
     if let Some(media) = snapshot.system.media.as_ref() {
         parts.push(media_summary(media));
+        parts.push("Scroll to change tracks".to_string());
     }
 
     parts.join("\n")
@@ -1116,7 +1135,10 @@ mod tests {
 
         assert_eq!(power.icon_name, "power-profile-performance-symbolic");
         assert_eq!(power.label, None);
-        assert_eq!(power.tooltip, "Power profile: Performance");
+        assert_eq!(
+            power.tooltip,
+            "Power profile: Performance\nScroll to switch power profiles"
+        );
         assert!(!power.classes.iter().any(|class| class == "charging"));
     }
 
