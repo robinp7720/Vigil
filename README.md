@@ -45,6 +45,13 @@ on that display. Right-click the bell to toggle Do Not Disturb, scroll over the
 speaker to change tracks or scroll over Power to switch profiles. Press Escape
 or click outside Quick Settings to dismiss it.
 
+Open Cast to find Miracast and Chromecast receivers. Discovery runs only while
+the page is open. The selected session runs separately in `vigil-cast.service`.
+Reopen Cast to stop it. Requires GNOME Network Displays 0.99, a screencast
+portal and the [dotfiles cast helper](https://github.com/robinp7720/dotfiles/blob/master/scripts/cast_display.sh).
+The optional local daemon under `~/.dotfiles/tools/network-displays/target`
+takes precedence over the packaged daemon.
+
 Open Power to see the last hour of battery level and draw. Hover over either
 graph to compare the nearest readings at the same time. Draw measures power
 leaving the battery, so charging and idle periods appear as gaps. Vigil imports
@@ -53,6 +60,7 @@ samples in memory and hides graphs with no readings.
 
 ```sh
 vigil control-center toggle
+vigil control-center open --context cast
 vigil timer start 25m --label Focus
 vigil media play-pause
 ```

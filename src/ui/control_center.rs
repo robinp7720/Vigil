@@ -1,5 +1,6 @@
 mod audio;
 mod battery_history;
+mod cast;
 mod connectivity;
 mod dismiss_targets;
 mod notification_images;
@@ -50,6 +51,7 @@ pub enum ControlCenterFocus {
     Keyboard,
     Resources,
     Storage,
+    Cast,
     AiUsage,
     Network,
     Bluetooth,
@@ -60,11 +62,12 @@ pub enum ControlCenterFocus {
 }
 
 impl ControlCenterFocus {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Overview,
         Self::Keyboard,
         Self::Resources,
         Self::Storage,
+        Self::Cast,
         Self::AiUsage,
         Self::Network,
         Self::Bluetooth,
@@ -80,6 +83,7 @@ impl ControlCenterFocus {
             Self::Keyboard => "keyboard",
             Self::Resources => "resources",
             Self::Storage => "storage",
+            Self::Cast => "cast",
             Self::AiUsage => "ai-usage",
             Self::Network => "network",
             Self::Bluetooth => "bluetooth",
@@ -96,6 +100,7 @@ impl ControlCenterFocus {
             Self::Keyboard => "Keyboard",
             Self::Resources => "System Resources",
             Self::Storage => "Storage",
+            Self::Cast => "Cast",
             Self::AiUsage => "AI Usage",
             Self::Network => "Network",
             Self::Bluetooth => "Bluetooth",
@@ -112,6 +117,7 @@ impl ControlCenterFocus {
             Self::Keyboard => "keyboard",
             Self::Resources => "system",
             Self::Storage => "system",
+            Self::Cast => "cast",
             Self::AiUsage => "system",
             Self::Network => "network",
             Self::Bluetooth => "bluetooth",
@@ -130,6 +136,7 @@ impl From<DesktopContext> for ControlCenterFocus {
             DesktopContext::Keyboard => Self::Keyboard,
             DesktopContext::Resources => Self::Resources,
             DesktopContext::Storage => Self::Storage,
+            DesktopContext::Cast => Self::Cast,
             DesktopContext::Network => Self::Network,
             DesktopContext::Bluetooth => Self::Bluetooth,
             DesktopContext::Audio => Self::Audio,
@@ -147,6 +154,7 @@ impl From<ControlCenterFocus> for DesktopContext {
             ControlCenterFocus::Keyboard => Self::Keyboard,
             ControlCenterFocus::Resources => Self::Resources,
             ControlCenterFocus::Storage => Self::Storage,
+            ControlCenterFocus::Cast => Self::Cast,
             // AI usage is an internal detail page; Luma's system context is unchanged.
             ControlCenterFocus::AiUsage => Self::Resources,
             ControlCenterFocus::Network => Self::Network,
@@ -307,6 +315,7 @@ pub struct ControlCenterSpec {
     pub keyboard: KeyboardControlSpec,
     pub cpu_percent: Option<u8>,
     pub memory_percent: Option<u8>,
+    pub cast_output: bool,
     pub storage: crate::StorageState,
     pub storage_health: Option<SourceHealth>,
     pub ai_usage: crate::AiUsageState,
@@ -513,6 +522,7 @@ pub fn build_control_center_spec(snapshot: &BarSnapshot) -> ControlCenterSpec {
         keyboard: keyboard_control_spec(&system.keyboard_layout),
         cpu_percent: system.resources.cpu_percent,
         memory_percent: system.resources.memory_percent,
+        cast_output: snapshot.outputs.contains_key("CAST-1"),
         storage: system.storage.clone(),
         storage_health: system.source_health.get(&SourceId::Storage).cloned(),
         ai_usage: system.ai_usage.clone(),
@@ -1157,6 +1167,7 @@ pub struct ControlCenterView {
     artwork: ArtworkController,
     keyboard_summary: gtk::Label,
     resources_summary: gtk::Label,
+    cast_label: gtk::Label,
     storage: storage::StorageView,
     storage_summaries: Vec<gtk::Label>,
     ai_usage: AiUsageView,
@@ -1455,7 +1466,14 @@ impl ControlCenterView {
         let (storage_button, storage_summary) = summary_tile("drive-harddisk-symbolic", "Storage");
         storage_summary.set_max_width_chars(40);
         connect_navigation(&storage_button, ControlCenterFocus::Storage, &navigation);
-        overview.append(&storage_button);
+        let devices = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        devices.set_homogeneous(true);
+        devices.append(&storage_button);
+        let (cast_button, cast_label) = summary_tile("tv-symbolic", "Cast");
+        cast_label.set_max_width_chars(24);
+        connect_navigation(&cast_button, ControlCenterFocus::Cast, &navigation);
+        devices.append(&cast_button);
+        overview.append(&devices);
         overview.append(&section_eyebrow("Desktop"));
         overview.append(&desktop_mode_row(ActionHandle {
             sender: action_sender.clone(),
@@ -1640,6 +1658,10 @@ impl ControlCenterView {
         }
 
         let motion = Rc::new(ControlCenterMotion::new(&window, &root, &panel_morph));
+        stack.add_named(
+            &cast::page(&motion),
+            Some(ControlCenterFocus::Cast.as_str()),
+        );
 
         {
             let notification_control = notification_control.clone();
@@ -1904,6 +1926,7 @@ impl ControlCenterView {
             keyboard_summary,
             resources_summary,
             storage,
+            cast_label,
             storage_summaries: vec![storage_summary, resources_storage_summary],
             ai_usage,
             ai_usage_summary,
@@ -2206,6 +2229,15 @@ impl ControlCenterView {
         }
         if matches!(page, Overview) && previous.is_none_or(|old| old.keyboard != spec.keyboard) {
             self.keyboard_summary.set_label(&spec.keyboard.summary);
+        }
+        if matches!(page, Overview)
+            && previous.is_none_or(|old| old.cast_output != spec.cast_output)
+        {
+            self.cast_label.set_label(if spec.cast_output {
+                "Manage CAST-1"
+            } else {
+                "Network display"
+            });
         }
         if matches!(page, Storage)
             && previous.is_none_or(|old| {

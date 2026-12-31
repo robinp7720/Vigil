@@ -1785,7 +1785,9 @@ impl PrimarySurface {
             ControlCenterFocus::Power => Some(SystemModuleId::Power),
             ControlCenterFocus::Notifications => Some(SystemModuleId::Notifications),
             ControlCenterFocus::Clock => Some(SystemModuleId::Clock),
-            ControlCenterFocus::Overview | ControlCenterFocus::Storage => None,
+            ControlCenterFocus::Overview
+            | ControlCenterFocus::Storage
+            | ControlCenterFocus::Cast => None,
         };
         module_id
             .and_then(|id| self.status_buttons.get(&id))

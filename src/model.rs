@@ -446,6 +446,7 @@ pub enum DesktopContext {
     Keyboard,
     Resources,
     Storage,
+    Cast,
     Network,
     Bluetooth,
     Audio,
@@ -455,11 +456,12 @@ pub enum DesktopContext {
 }
 
 impl DesktopContext {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Overview,
         Self::Keyboard,
         Self::Resources,
         Self::Storage,
+        Self::Cast,
         Self::Network,
         Self::Bluetooth,
         Self::Audio,
@@ -474,6 +476,7 @@ impl DesktopContext {
             Self::Keyboard => "keyboard",
             Self::Resources => "resources",
             Self::Storage => "storage",
+            Self::Cast => "cast",
             Self::Network => "network",
             Self::Bluetooth => "bluetooth",
             Self::Audio => "audio",

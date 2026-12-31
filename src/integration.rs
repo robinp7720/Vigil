@@ -68,6 +68,19 @@ pub fn context_snapshot(snapshot: &BarSnapshot, context: DesktopContext) -> Cont
         DesktopContext::Overview => overview_snapshot(snapshot),
         DesktopContext::Keyboard => keyboard_snapshot(snapshot),
         DesktopContext::Resources => resources_snapshot(snapshot),
+        DesktopContext::Cast => make_snapshot(
+            DesktopContext::Cast,
+            "Cast",
+            "tv-symbolic",
+            if snapshot.outputs.contains_key("CAST-1") {
+                "Manage CAST-1"
+            } else {
+                "Choose a network display"
+            },
+            "Share a screen or virtual monitor with a Miracast or Chromecast TV",
+            ContextHealth::Healthy,
+            Vec::new(),
+        ),
         DesktopContext::Storage => {
             let storage = &snapshot.system.storage;
             let summary = storage
