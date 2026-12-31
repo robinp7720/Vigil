@@ -4,6 +4,7 @@ use std::rc::{Rc, Weak};
 use std::sync::mpsc::Sender;
 
 use gtk::gdk;
+use gtk::gio;
 use gtk::gio::prelude::ListModelExtManual;
 use gtk::glib;
 use gtk::pango::EllipsizeMode;
@@ -1211,6 +1212,53 @@ pub struct PrimarySurface {
     current_spec: Option<SurfaceSpec>,
 }
 
+// A transient session-bus name is the entire contract with vigil-auth.
+// The indicator is informational only. No action, identity or answer enters Vigil.
+fn authentication_indicator(output: &str, center: Option<Weak<ControlCenterView>>) -> gtk::Box {
+    let badge = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    badge.add_css_class("auth-indicator");
+    badge.set_valign(gtk::Align::Center);
+    badge.set_visible(false);
+    badge.append(&gtk::Image::from_icon_name("security-high-symbolic"));
+    let label = gtk::Label::new(Some("Authentication"));
+    label.set_ellipsize(EllipsizeMode::End);
+    badge.append(&label);
+
+    let name = format!("org.vigil.Auth.Output_{output}");
+    if !gio::dbus_is_name(&name) {
+        return badge;
+    }
+    let show = badge.downgrade();
+    let hide = badge.downgrade();
+    let watch = gio::bus_watch_name(
+        gio::BusType::Session,
+        &name,
+        gio::BusNameWatcherFlags::NONE,
+        move |_, _, _| {
+            if let Some(center) = center.as_ref().and_then(Weak::upgrade)
+                && center.is_visible()
+            {
+                center.dismiss_now();
+            }
+            if let Some(badge) = show.upgrade() {
+                badge.set_visible(true);
+            }
+        },
+        move |_, _| {
+            if let Some(badge) = hide.upgrade() {
+                badge.set_visible(false);
+            }
+        },
+    );
+    let watch = Cell::new(Some(watch));
+    badge.connect_destroy(move |_| {
+        if let Some(id) = watch.take() {
+            gio::bus_unwatch_name(id);
+        }
+    });
+    badge
+}
+
 impl PrimarySurface {
     fn new(
         application: &gtk::Application,
@@ -1380,6 +1428,10 @@ impl PrimarySurface {
             context_dirty.clone(),
             notification_control.clone(),
         );
+        system_box.prepend(&authentication_indicator(
+            &spec.output_name,
+            Some(Rc::downgrade(&control_center)),
+        ));
         register_control_window(
             "control-center",
             control_center.clone(),
@@ -1852,6 +1904,7 @@ impl ReducedSurface {
         });
 
         left.append(&title_button);
+        right.append(&authentication_indicator(&spec.output_name, None));
         right.append(&warning_label);
         right.append(&clock_button);
         root.attach(&left, 0, 0, 1, 1);

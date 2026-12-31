@@ -26,6 +26,12 @@ Wayland session, then add it to your compositor's startup configuration.
 Add `~/.local/bin` to your `PATH` to use the commands below.
 Vigil provides notifications, so stop any other notification daemon first.
 
+When the optional vigil-auth Polkit agent opens a prompt, Vigil dismisses Quick
+Settings on that output and shows an authentication indicator. The agent owns
+`org.vigil.Auth.Output_<connector>` on the session bus while the prompt is open.
+The badge only indicates activity. It receives no credentials and doesn't verify
+the identity of the bus name owner.
+
 Audio uses `wpctl` and `pactl`. Media uses `playerctl` and the session bus.
 Network controls use NetworkManager. Bluetooth and power profiles use BlueZ
 and power-profiles-daemon. Install `brightnessctl` for backlight controls and
