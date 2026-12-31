@@ -1,5 +1,7 @@
 //! Discover receivers only while the page is mapped. The selected stream and
 //! its output live in a separate user service, independent of panel hotplug.
+mod airplay;
+
 use super::*;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
@@ -12,8 +14,32 @@ const MANAGER: &str = "org.gnome.NetworkDisplays.Manager";
 const UNIT: &str = "vigil-cast.service";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum Target {
+    NetworkDisplays(String),
+    AirPlay {
+        ip: std::net::Ipv4Addr,
+        port: u16,
+        id: String,
+    },
+}
+
+impl Target {
+    fn args(&self) -> Vec<String> {
+        match self {
+            Self::NetworkDisplays(uuid) => vec!["--receiver".into(), uuid.clone()],
+            Self::AirPlay { ip, port, id } => vec![
+                "--airplay".into(),
+                ip.to_string(),
+                port.to_string(),
+                id.clone(),
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Receiver {
-    uuid: String,
+    target: Target,
     name: String,
     protocol: &'static str,
 }
@@ -33,7 +59,7 @@ fn receiver(mut fields: HashMap<String, OwnedValue>) -> Option<Receiver> {
         return None;
     }
     Some(Receiver {
-        uuid,
+        target: Target::NetworkDisplays(uuid),
         name: name.chars().take(100).collect(),
         protocol,
     })
@@ -61,12 +87,10 @@ impl Drop for Discovery {
     }
 }
 
-fn discover(connection: &Connection, daemon: &mut Option<Discovery>) -> Result<State> {
+fn discover(connection: &Connection, daemon: &mut Option<Discovery>) -> Result<Vec<Receiver>> {
     let bus = DBusProxy::new(connection)?;
     if bus.name_has_owner("org.gnome.NetworkDisplays".try_into()?)? {
-        return Ok(State::Message(
-            "Close the standalone Network Displays window to cast here.".into(),
-        ));
+        bail!("Close the standalone Network Displays window to cast here.");
     }
     if !bus.name_has_owner(MANAGER.try_into()?)? {
         if daemon.is_some() {
@@ -82,7 +106,7 @@ fn discover(connection: &Connection, daemon: &mut Option<Discovery>) -> Result<S
             .spawn()
             .context("Install GNOME Network Displays 0.99 or later to find receivers.")?;
         *daemon = Some(Discovery(child));
-        return Ok(State::Available(vec![]));
+        return Ok(vec![]);
     }
     let proxy = Proxy::new(
         connection,
@@ -91,9 +115,7 @@ fn discover(connection: &Connection, daemon: &mut Option<Discovery>) -> Result<S
         MANAGER,
     )?;
     let entries: Vec<HashMap<String, OwnedValue>> = proxy.get_property("Displays")?;
-    let mut receivers: Vec<_> = entries.into_iter().filter_map(receiver).collect();
-    receivers.sort_by_key(|r| (r.protocol == "Chromecast", r.name.to_lowercase()));
-    Ok(State::Available(receivers))
+    Ok(entries.into_iter().filter_map(receiver).collect())
 }
 
 fn session(connection: &Connection) -> Result<Option<String>> {
@@ -149,7 +171,7 @@ fn start(display: &Receiver) -> Result<()> {
             "--property=TimeoutStartSec=10s",
         ])
         .arg(script)
-        .args(["--receiver", &display.uuid]))
+        .args(display.target.args()))
 }
 
 fn worker(requests: mpsc::Receiver<Request>, updates: &async_channel::Sender<State>) -> Result<()> {
@@ -157,10 +179,30 @@ fn worker(requests: mpsc::Receiver<Request>, updates: &async_channel::Sender<Sta
         .method_timeout(Duration::from_secs(3))
         .build()?;
     let mut daemon = None;
+    let mut airplay = None;
     loop {
         let state = match session(&connection)? {
             Some(name) => State::Session(name),
-            None => discover(&connection, &mut daemon)?,
+            None => {
+                let browser = airplay.get_or_insert_with(|| {
+                    airplay::Browser::start()
+                        .map_err(|e| warn!("AirPlay discovery: {e}"))
+                        .ok()
+                });
+                let mut receivers = Vec::new();
+                if let Some(browser) = browser {
+                    browser.append(&mut receivers);
+                }
+                match discover(&connection, &mut daemon) {
+                    Err(error) if receivers.is_empty() => State::Message(error.to_string()),
+                    network => {
+                        receivers.extend(network.unwrap_or_default());
+                        receivers
+                            .sort_by_key(|r| (r.protocol == "Chromecast", r.name.to_lowercase()));
+                        State::Available(receivers)
+                    }
+                }
+            }
         };
         if updates.send_blocking(state).is_err() {
             break;
@@ -284,7 +326,7 @@ fn render(root: &gtk::Box, state: &State, tx: &Sender<Request>, motion: &Rc<Cont
                 });
                 root.append(&row);
             }
-            let hint = gtk::Label::new(Some("For Miracast, open Screen Mirroring on your TV."));
+            let hint = gtk::Label::new(Some("Enable AirPlay or open Screen Mirroring on your TV."));
             hint.add_css_class("supporting-text");
             hint.set_xalign(0.);
             hint.set_wrap(true);

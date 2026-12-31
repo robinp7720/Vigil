@@ -45,12 +45,17 @@ on that display. Right-click the bell to toggle Do Not Disturb, scroll over the
 speaker to change tracks or scroll over Power to switch profiles. Press Escape
 or click outside Quick Settings to dismiss it.
 
-Open Cast to find Miracast and Chromecast receivers. Discovery runs only while
-the page is open. The selected session runs separately in `vigil-cast.service`.
-Reopen Cast to stop it. Requires GNOME Network Displays 0.99, a screencast
+Open Cast to find AirPlay, Miracast and Chromecast displays. Discovery runs only
+while the page is open. The selected session runs separately in
+`vigil-cast.service`. Reopen Cast to stop it. All three use a screencast
 portal and the [dotfiles cast helper](https://github.com/robinp7720/dotfiles/blob/master/scripts/cast_display.sh).
-The optional local daemon under `~/.dotfiles/tools/network-displays/target`
-takes precedence over the packaged daemon.
+
+- AirPlay uses `avahi-browse`, [Doubletake](https://github.com/omarroth/doubletake)
+  0.7 and `pinentry-qt`. The list includes IPv4 receivers advertising screen
+  mirroring. Select the **doubletake** audio output to send sound.
+- Miracast and Chromecast use GNOME Network Displays 0.99. The optional local
+  daemon under `~/.dotfiles/tools/network-displays/target` takes precedence
+  over the packaged daemon.
 
 Open Power to see the last hour of battery level and draw. Hover over either
 graph to compare the nearest readings at the same time. Draw measures power

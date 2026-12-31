@@ -77,7 +77,7 @@ pub fn context_snapshot(snapshot: &BarSnapshot, context: DesktopContext) -> Cont
             } else {
                 "Choose a network display"
             },
-            "Share a screen or virtual monitor with a Miracast or Chromecast TV",
+            "Share a screen or virtual monitor with AirPlay, Miracast or Chromecast",
             ContextHealth::Healthy,
             Vec::new(),
         ),
