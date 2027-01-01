@@ -337,6 +337,145 @@ pub struct NetworkState {
     pub download_history: Vec<u64>,
     #[serde(default)]
     pub upload_history: Vec<u64>,
+    /// One entry per SSID and security kind: in range, saved, or both.
+    #[serde(default)]
+    pub networks: Vec<WifiNetworkState>,
+    #[serde(default)]
+    pub vpns: Vec<VpnState>,
+    #[serde(default)]
+    pub scanning: bool,
+    /// Counts finished Wi-Fi connection attempts so a form can tell the result
+    /// of its own request from the error an earlier one left behind.
+    #[serde(default)]
+    pub wifi_attempts: u64,
+    /// The last request that failed without belonging to a listed network.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WifiSecurity {
+    #[default]
+    Open,
+    /// Opportunistic encryption (OWE): no password, but not readable over the air.
+    Enhanced,
+    Personal,
+    Enterprise,
+    /// WEP, which needs key indexes the quick settings form does not offer.
+    Legacy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NetworkOperation {
+    Connecting,
+    Disconnecting,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiNetworkState {
+    /// Stable across scans: the SSID bytes in hex and the security kind.
+    pub id: String,
+    pub ssid: String,
+    pub security: WifiSecurity,
+    /// Signal level from 0 to 4; `None` while out of range. Levels instead of
+    /// percentages keep small fluctuations from changing the state.
+    pub signal: Option<u8>,
+    pub connected: bool,
+    pub saved: Option<SavedNetworkState>,
+    pub operation: Option<NetworkOperation>,
+    /// The saved password was rejected and can be entered again.
+    pub needs_password: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedNetworkState {
+    pub uuid: String,
+    pub autoconnect: bool,
+    /// Whether a new password alone can repair it, unlike a certificate login.
+    pub password_editable: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnState {
+    pub uuid: String,
+    pub name: String,
+    pub connected: bool,
+    pub operation: Option<NetworkOperation>,
+    pub error: Option<String>,
+}
+
+/// A password on its way to NetworkManager. Formatting and serializing it
+/// yield a placeholder, so logs and saved routines cannot contain it.
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("<redacted>")
+    }
+}
+
+impl Serialize for Secret {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("<redacted>")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WifiCredentials {
+    None,
+    Password(Secret),
+    Enterprise(EnterpriseCredentials),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnterpriseCredentials {
+    pub method: EapMethod,
+    pub identity: String,
+    pub password: Secret,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EapMethod {
+    Peap(EapTunnel),
+    /// TTLS, with PAP inside the tunnel instead of MSCHAPv2 when `pap` is set.
+    Ttls {
+        tunnel: EapTunnel,
+        pap: bool,
+    },
+    /// EAP-PWD authenticates both sides with the password; no certificates.
+    Pwd,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EapTunnel {
+    pub anonymous_identity: Option<String>,
+    pub server: ServerCheck,
+}
+
+/// How to check that the login server belongs to the network's owner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerCheck {
+    /// Any publicly trusted authority, so the server name must match too.
+    SystemAuthorities {
+        domain: String,
+    },
+    Certificate {
+        path: PathBuf,
+        domain: Option<String>,
+    },
+    Unverified,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -504,6 +643,12 @@ pub enum ContextAction {
     },
     SetWifiEnabled {
         enabled: bool,
+    },
+    ConnectNetwork {
+        uuid: String,
+    },
+    DisconnectNetwork {
+        uuid: String,
     },
     SetBluetoothPowered {
         powered: bool,
@@ -841,6 +986,30 @@ pub enum ActionIntent {
     SetWifiEnabled {
         enabled: bool,
     },
+    SetWifiScanning {
+        enabled: bool,
+    },
+    /// Join a network in range, or retry a saved one with a new password.
+    JoinWifiNetwork {
+        id: String,
+        credentials: WifiCredentials,
+    },
+    /// Activate a saved Wi-Fi network or VPN.
+    ConnectNetwork {
+        uuid: String,
+    },
+    DisconnectNetwork {
+        uuid: String,
+    },
+    CancelWifiConnection,
+    ForgetNetwork {
+        uuid: String,
+    },
+    SetNetworkAutoconnect {
+        uuid: String,
+        enabled: bool,
+    },
+    OpenNetworkEditor,
     SetBluetoothPowered {
         powered: bool,
     },

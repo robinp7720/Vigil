@@ -50,21 +50,22 @@ pub use model::{
     BluetoothPairingPromptKind, BluetoothPairingResponse, BluetoothState, BrightnessState,
     CalendarAgenda, CalendarAgendaEvent, CalendarEvent, ClockState, CommandActivity,
     ConnectivityState, ContextAction, ContextActionSpec, ContextHealth, ContextSnapshot,
-    DesktopContext, Direction, FilesystemUsage, KeyboardLayoutOption, KeyboardLayoutState,
-    LockscreenSnapshot, MediaControlAction, MediaState, NetworkState, Notification,
-    NotificationAction, NotificationState, NotificationUrgency, OutputRole, OutputState,
-    PlaybackStatus, PowerProfile, PowerState, PowerStats, ResourceState, SourceHealth, SourceId,
-    StateUpdate, StorageState, SystemState, SystemUpdate, TimerState, TokenUsage, WindowState,
-    WorkspaceState,
+    DesktopContext, Direction, EapMethod, EapTunnel, EnterpriseCredentials, FilesystemUsage,
+    KeyboardLayoutOption, KeyboardLayoutState, LockscreenSnapshot, MediaControlAction, MediaState,
+    NetworkOperation, NetworkState, Notification, NotificationAction, NotificationState,
+    NotificationUrgency, OutputRole, OutputState, PlaybackStatus, PowerProfile, PowerState,
+    PowerStats, ResourceState, SavedNetworkState, Secret, ServerCheck, SourceHealth, SourceId,
+    StateUpdate, StorageState, SystemState, SystemUpdate, TimerState, TokenUsage, VpnState,
+    WifiCredentials, WifiNetworkState, WifiSecurity, WindowState, WorkspaceState,
 };
 pub use notifications::{NotificationCommand, NotificationControl, spawn_notification_server};
 pub use sources::{
-    BluetoothCommand, BluetoothControlClient, CalendarMonthRequest, CalendarRecord,
-    SourceSupervisor, battery_severity, parse_calendar_agenda_json, parse_calendar_json,
-    read_proc_sample, spawn_ai_usage_source, spawn_audio_source, spawn_bluetooth_source,
-    spawn_brightness_source, spawn_calendar_agenda_source, spawn_calendar_source,
-    spawn_clock_source, spawn_media_source, spawn_network_source, spawn_power_source,
-    spawn_resource_source,
+    BluetoothCommand, BluetoothControlClient, CalendarMonthRequest, CalendarRecord, NetworkCommand,
+    NetworkControlClient, SourceSupervisor, battery_severity, parse_calendar_agenda_json,
+    parse_calendar_json, read_proc_sample, spawn_ai_usage_source, spawn_audio_source,
+    spawn_bluetooth_source, spawn_brightness_source, spawn_calendar_agenda_source,
+    spawn_calendar_source, spawn_clock_source, spawn_media_source, spawn_network_source,
+    spawn_power_source, spawn_resource_source,
 };
 pub use state::StateStore;
 pub use suggestions::{Suggestion, SuggestionAction, SuggestionEngine, SuggestionSource};

@@ -7,12 +7,14 @@ mod notification_images;
 mod power;
 mod storage;
 mod time;
+mod wifi;
 
 use audio::*;
 use connectivity::*;
 use power::*;
 pub(super) use power::{battery_hero_detail, battery_level_icon, format_watts};
 use time::*;
+pub use wifi::NetworkManagerSpec;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -305,6 +307,7 @@ pub struct CalendarControlSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlCenterSpec {
     pub network: QuickControlSpec,
+    pub network_manager: NetworkManagerSpec,
     pub network_traffic: NetworkTrafficSpec,
     pub bluetooth: QuickControlSpec,
     pub bluetooth_manager: BluetoothManagerSpec,
@@ -448,6 +451,7 @@ pub fn build_control_center_spec(snapshot: &BarSnapshot) -> ControlCenterSpec {
 
     ControlCenterSpec {
         network,
+        network_manager: wifi::network_manager_spec(&system.network),
         network_traffic: NetworkTrafficSpec {
             interface: system.network.interface.clone(),
             download_bytes_per_second: system.network.download_bytes_per_second,
@@ -1483,12 +1487,6 @@ impl ControlCenterView {
         }));
         stack.add_named(&overview, Some(ControlCenterFocus::Overview.as_str()));
 
-        let network_page = network_page();
-        stack.add_named(
-            &network_page.connectivity.root,
-            Some(ControlCenterFocus::Network.as_str()),
-        );
-
         let bluetooth_page = bluetooth_page();
         stack.add_named(
             &bluetooth_page.root,
@@ -1658,6 +1656,25 @@ impl ControlCenterView {
         }
 
         let motion = Rc::new(ControlCenterMotion::new(&window, &root, &panel_morph));
+        let editor = glib::find_program_in_path("nm-connection-editor").map(|_| {
+            let sender = action_sender.clone();
+            let motion = Rc::downgrade(&motion);
+            Rc::new(move || {
+                let _ = sender.send(ActionRequest {
+                    origin: control_center_origin(ControlCenterFocus::Network, "editor"),
+                    intent: ActionIntent::OpenNetworkEditor,
+                });
+                // The panel holds the keyboard, which the editor needs.
+                if let Some(motion) = motion.upgrade() {
+                    motion.dismiss();
+                }
+            }) as Rc<dyn Fn()>
+        });
+        let network_page = network_page(wifi::WifiSection::new(action_sender.clone(), editor));
+        stack.add_named(
+            &network_page.connectivity.root,
+            Some(ControlCenterFocus::Network.as_str()),
+        );
         stack.add_named(
             &cast::page(&motion),
             Some(ControlCenterFocus::Cast.as_str()),
@@ -1843,6 +1860,7 @@ impl ControlCenterView {
         let nav_for_close = navigation.clone();
         let current_for_close = current.clone();
         let discovery_for_close = bluetooth_discovery_active.clone();
+        let wifi_for_close = network_page.wifi.clone();
         let sender_for_close = action_sender.clone();
         window.connect_visible_notify(move |window| {
             if !window.is_visible() {
@@ -1855,6 +1873,7 @@ impl ControlCenterView {
                     &discovery_for_close,
                     false,
                 );
+                wifi_for_close.set_visible(false);
             }
         });
 
@@ -2039,6 +2058,9 @@ impl ControlCenterView {
             &self.bluetooth_discovery_active,
             self.current_page() == ControlCenterFocus::Bluetooth,
         );
+        if self.current_page() != ControlCenterFocus::Network {
+            self.network_page.wifi.set_visible(false);
+        }
     }
 
     /// Hides immediately without a morph (session lock, IPC close).
@@ -2049,6 +2071,7 @@ impl ControlCenterView {
             &self.bluetooth_discovery_active,
             false,
         );
+        self.network_page.wifi.set_visible(false);
         self.motion.hide_now();
     }
 
@@ -2059,6 +2082,7 @@ impl ControlCenterView {
             &self.bluetooth_discovery_active,
             false,
         );
+        self.network_page.wifi.set_visible(false);
         self.motion.dismiss();
     }
 
@@ -2073,6 +2097,7 @@ impl ControlCenterView {
             &self.bluetooth_discovery_active,
             false,
         );
+        self.network_page.wifi.set_visible(false);
         self.motion.destroy();
     }
 
@@ -2323,6 +2348,13 @@ impl ControlCenterView {
         }
         if matches!(page, Network) && previous.is_none_or(|old| old.network != spec.network) {
             update_connectivity_page(&self.network_page.connectivity, &spec.network);
+        }
+        if matches!(page, Network)
+            && previous.is_none_or(|old| old.network_manager != spec.network_manager)
+        {
+            self.network_page.wifi.update(&spec.network_manager);
+            // Scanning follows the radio while the page stays open.
+            self.network_page.wifi.set_visible(true);
         }
         if matches!(page, Network)
             && previous.is_none_or(|old| old.network_traffic != spec.network_traffic)
@@ -4014,6 +4046,7 @@ mod tests {
             upload_bytes_per_second: Some(512),
             download_history: vec![0, 512, 1536],
             upload_history: vec![0, 128, 512],
+            ..NetworkState::default()
         };
         snapshot.system.bluetooth = BluetoothState {
             available: true,

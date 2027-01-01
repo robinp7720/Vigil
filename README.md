@@ -45,6 +45,14 @@ on that display. Right-click the bell to toggle Do Not Disturb, scroll over the
 speaker to change tracks or scroll over Power to switch profiles. Press Escape
 or click outside Quick Settings to dismiss it.
 
+Open Network to join, disconnect or forget Wi-Fi networks and to switch saved
+VPNs. Vigil scans only while the page is open. Personal networks ask for their
+password. Enterprise networks support PEAP, TTLS and EAP-PWD, with the login
+server checked against the system certificates and a server name, or against a
+certificate file. A new network is saved once it connects. Passwords go straight
+to NetworkManager over D-Bus. Certificate logins (EAP-TLS), WEP, hidden networks
+and address settings open in `nm-connection-editor` when it is installed.
+
 Open Cast to find AirPlay, Miracast and Chromecast displays. Discovery runs only
 while the page is open. The selected session runs separately in
 `vigil-cast.service`. Reopen Cast to stop it. All three use a screencast
@@ -132,7 +140,15 @@ never enter history or unread counts.
 
 ## Testing
 
-`cargo test --locked` covers the model and providers. The following tests
+`cargo test --locked` covers the model and providers. The network controller also
+has a test against a fake NetworkManager on a private bus, which needs
+`dbus-daemon`, python-dbus and python-gobject:
+
+```sh
+cargo test --locked --test network -- --ignored
+```
+
+The following tests
 create private Niri, D-Bus and state directories. Install Niri, Xvfb,
 `xvfb-run`, `dbus-run-session`, `xdotool`, `grim` and `notify-send` to run them.
 The second test saves synthetic screenshots in `target/desktop-test/`. Pointer

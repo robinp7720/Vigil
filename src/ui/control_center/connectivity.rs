@@ -33,9 +33,13 @@ pub(super) fn network_control_spec(network: &crate::NetworkState) -> QuickContro
         } else if wired_connection {
             "On · Ethernet active".to_string()
         } else {
+            // A VPN can be the primary connection, so prefer the network itself.
             network
-                .label
-                .clone()
+                .networks
+                .iter()
+                .find(|network| network.connected)
+                .map(|network| network.ssid.clone())
+                .or_else(|| network.label.clone())
                 .unwrap_or_else(|| "Not connected".to_string())
         };
         return QuickControlSpec {
@@ -92,8 +96,6 @@ pub(super) struct ConnectivityPage {
     pub(super) eyebrow: gtk::Label,
     pub(super) state: gtk::Label,
     pub(super) detail: gtk::Label,
-    pub(super) toggle_row: gtk::Box,
-    pub(super) toggle_label: gtk::Label,
     pub(super) toggle: gtk::Switch,
 }
 
@@ -109,6 +111,7 @@ pub(super) struct BluetoothPage {
 
 pub(super) struct NetworkPage {
     pub(super) connectivity: ConnectivityPage,
+    pub(super) wifi: Rc<wifi::WifiSection>,
     pub(super) traffic_root: gtk::Box,
     pub(super) interface: gtk::Label,
     pub(super) download: TrafficGraph,
@@ -122,8 +125,9 @@ pub(super) struct TrafficGraph {
     pub(super) history: Rc<RefCell<Vec<u64>>>,
 }
 
-pub(super) fn network_page() -> NetworkPage {
+pub(super) fn network_page(wifi: Rc<wifi::WifiSection>) -> NetworkPage {
     let connectivity = connectivity_page("network-wireless-symbolic", "Wi-Fi");
+    connectivity.root.append(&wifi.root);
     let traffic_root = gtk::Box::new(gtk::Orientation::Vertical, 7);
     traffic_root.add_css_class("network-traffic");
     let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -146,6 +150,7 @@ pub(super) fn network_page() -> NetworkPage {
     connectivity.root.append(&traffic_root);
     NetworkPage {
         connectivity,
+        wifi,
         traffic_root,
         interface,
         download,
@@ -285,27 +290,18 @@ pub(super) fn connectivity_page(icon_name: &str, title: &str) -> ConnectivityPag
     text.append(&eyebrow);
     text.append(&state);
     text.append(&detail);
-    hero.append(&text);
-    page.append(&hero);
-
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    row.add_css_class("detail-action-row");
-    let label = gtk::Label::new(Some(&format!("Enable {title}")));
-    label.set_xalign(0.0);
-    label.set_hexpand(true);
     let toggle = gtk::Switch::new();
     toggle.set_valign(gtk::Align::Center);
-    row.append(&label);
-    row.append(&toggle);
-    page.append(&row);
+    toggle.set_tooltip_text(Some(&format!("Turn {title} on or off")));
+    hero.append(&text);
+    hero.append(&toggle);
+    page.append(&hero);
     ConnectivityPage {
         root: page,
         icon,
         eyebrow,
         state,
         detail,
-        toggle_row: row,
-        toggle_label: label,
         toggle,
     }
 }
@@ -374,9 +370,7 @@ pub(super) fn update_connectivity_page(page: &ConnectivityPage, spec: &QuickCont
         "Disconnected"
     });
     page.detail.set_label(&spec.detail);
-    page.toggle_row.set_visible(spec.toggle_available);
-    page.toggle_label
-        .set_label(&format!("Enable {}", spec.label));
+    page.toggle.set_visible(spec.toggle_available);
     page.toggle.set_active(spec.enabled);
     page.toggle.set_sensitive(spec.toggle_available);
 }

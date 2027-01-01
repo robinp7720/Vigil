@@ -10,7 +10,8 @@ use serde::Deserialize;
 
 use crate::{
     ActionIntent, BluetoothCommand, BluetoothControlClient, CompositorAction, CompositorAdapter,
-    ControlRequest, Direction, MediaControlAction, PowerProfile,
+    ControlRequest, Direction, MediaControlAction, NetworkCommand, NetworkControlClient,
+    PowerProfile,
     compositor::{CompositorExecutor, compositor_executor},
     timers::TimerController,
 };
@@ -20,6 +21,7 @@ pub trait ActionBackend: Send {
     fn execute_service_command(&mut self, spec: ProcessSpec) -> Result<()>;
     fn set_audio_output(&mut self, sink_name: &str) -> Result<()>;
     fn control_bluetooth(&mut self, command: BluetoothCommand) -> Result<()>;
+    fn control_network(&mut self, command: NetworkCommand) -> Result<()>;
     fn launch_process(&mut self, spec: ProcessSpec) -> Result<()>;
     fn control_timer(&mut self, request: ControlRequest) -> Result<()>;
 }
@@ -141,6 +143,30 @@ impl<B: ActionBackend> ActionRouter<B> {
             ActionIntent::SetWifiEnabled { enabled } => {
                 self.backend.execute_service_command(wifi_process(enabled))
             }
+            ActionIntent::SetWifiScanning { enabled } => self
+                .backend
+                .control_network(NetworkCommand::SetScanning(enabled)),
+            ActionIntent::JoinWifiNetwork { id, credentials } => self
+                .backend
+                .control_network(NetworkCommand::Join { id, credentials }),
+            ActionIntent::ConnectNetwork { uuid } => {
+                self.backend.control_network(NetworkCommand::Connect(uuid))
+            }
+            ActionIntent::DisconnectNetwork { uuid } => self
+                .backend
+                .control_network(NetworkCommand::Disconnect(uuid)),
+            ActionIntent::CancelWifiConnection => {
+                self.backend.control_network(NetworkCommand::CancelWifi)
+            }
+            ActionIntent::ForgetNetwork { uuid } => {
+                self.backend.control_network(NetworkCommand::Forget(uuid))
+            }
+            ActionIntent::SetNetworkAutoconnect { uuid, enabled } => self
+                .backend
+                .control_network(NetworkCommand::SetAutoconnect { uuid, enabled }),
+            ActionIntent::OpenNetworkEditor => self
+                .backend
+                .launch_process(ProcessSpec::new("nm-connection-editor", [""; 0])),
             ActionIntent::SetBluetoothPowered { powered } => self
                 .backend
                 .control_bluetooth(BluetoothCommand::SetPowered(powered)),
@@ -284,6 +310,7 @@ pub struct SystemActionBackend {
     compositor: CompositorExecutor,
     timers: TimerController,
     bluetooth: BluetoothControlClient,
+    network: NetworkControlClient,
     cancelled: std::sync::Arc<AtomicBool>,
 }
 
@@ -293,7 +320,11 @@ impl SystemActionBackend {
         self
     }
 
-    pub fn from_env(bluetooth: BluetoothControlClient, timers: TimerController) -> Result<Self> {
+    pub fn from_env(
+        bluetooth: BluetoothControlClient,
+        network: NetworkControlClient,
+        timers: TimerController,
+    ) -> Result<Self> {
         let env = std::env::vars().collect::<Vec<_>>();
         let env_refs = env
             .iter()
@@ -304,6 +335,7 @@ impl SystemActionBackend {
             compositor: compositor_executor(&env_refs)?,
             timers,
             bluetooth,
+            network,
             cancelled: Default::default(),
         })
     }
@@ -312,11 +344,13 @@ impl SystemActionBackend {
         mut compositor: Box<dyn CompositorAdapter>,
         timers: TimerController,
         bluetooth: BluetoothControlClient,
+        network: NetworkControlClient,
     ) -> Self {
         Self {
             compositor: Box::new(move |action| compositor.execute(action)),
             timers,
             bluetooth,
+            network,
             cancelled: Default::default(),
         }
     }
@@ -337,6 +371,10 @@ impl ActionBackend for SystemActionBackend {
 
     fn control_bluetooth(&mut self, command: BluetoothCommand) -> Result<()> {
         self.bluetooth.send(command)
+    }
+
+    fn control_network(&mut self, command: NetworkCommand) -> Result<()> {
+        self.network.send(command)
     }
 
     fn launch_process(&mut self, spec: ProcessSpec) -> Result<()> {
@@ -573,7 +611,7 @@ mod tests {
     use crate::{
         ActionBackend, ActionCompletion, ActionIntent, ActionRequest, ActionResult, ActionRouter,
         BluetoothCommand, CompositorAction, ControlRequest, Direction, MediaControlAction,
-        PowerProfile, ProcessSpec, spawn_action_worker,
+        NetworkCommand, PowerProfile, ProcessSpec, spawn_action_worker,
     };
 
     use super::{default_sink_process, move_sink_input_process};
@@ -784,6 +822,56 @@ mod tests {
             )
         );
         assert_no_shell_expansion(&specs);
+    }
+
+    #[test]
+    fn network_actions_keep_passwords_out_of_process_arguments() {
+        let state = SpyState::default_shared();
+        let mut router = ActionRouter::new(SpyBackend::new(state.clone()));
+        let credentials = crate::WifiCredentials::Password(crate::Secret::new("hunter22"));
+        let uuid = "b5c6".to_string();
+        for intent in [
+            ActionIntent::SetWifiScanning { enabled: true },
+            ActionIntent::JoinWifiNetwork {
+                id: "home".into(),
+                credentials: credentials.clone(),
+            },
+            ActionIntent::ConnectNetwork { uuid: uuid.clone() },
+            ActionIntent::DisconnectNetwork { uuid: uuid.clone() },
+            ActionIntent::CancelWifiConnection,
+            ActionIntent::ForgetNetwork { uuid: uuid.clone() },
+            ActionIntent::SetNetworkAutoconnect {
+                uuid: uuid.clone(),
+                enabled: false,
+            },
+            ActionIntent::OpenNetworkEditor,
+        ] {
+            assert_eq!(router.execute(intent), ActionResult::Completed);
+        }
+        let state = state.lock().unwrap();
+        assert_eq!(
+            state.network_commands,
+            vec![
+                NetworkCommand::SetScanning(true),
+                NetworkCommand::Join {
+                    id: "home".into(),
+                    credentials,
+                },
+                NetworkCommand::Connect(uuid.clone()),
+                NetworkCommand::Disconnect(uuid.clone()),
+                NetworkCommand::CancelWifi,
+                NetworkCommand::Forget(uuid.clone()),
+                NetworkCommand::SetAutoconnect {
+                    uuid,
+                    enabled: false,
+                },
+            ]
+        );
+        assert!(state.service_commands.is_empty());
+        assert_eq!(
+            state.launched_processes,
+            vec![ProcessSpec::new("nm-connection-editor", [""; 0])]
+        );
     }
 
     #[test]
@@ -1118,6 +1206,7 @@ mod tests {
         service_commands: Vec<ProcessSpec>,
         audio_outputs: Vec<String>,
         bluetooth_commands: Vec<BluetoothCommand>,
+        network_commands: Vec<NetworkCommand>,
         launched_processes: Vec<ProcessSpec>,
         timer_requests: Vec<ControlRequest>,
         launch_error: Option<String>,
@@ -1161,6 +1250,11 @@ mod tests {
 
         fn control_bluetooth(&mut self, command: BluetoothCommand) -> Result<()> {
             self.state.lock().unwrap().bluetooth_commands.push(command);
+            Ok(())
+        }
+
+        fn control_network(&mut self, command: NetworkCommand) -> Result<()> {
+            self.state.lock().unwrap().network_commands.push(command);
             Ok(())
         }
 

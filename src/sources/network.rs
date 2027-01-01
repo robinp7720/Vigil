@@ -1,26 +1,31 @@
-use std::collections::VecDeque;
+mod wifi;
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
-    mpsc::{RecvTimeoutError, Sender},
+    mpsc::{self, Receiver, Sender, TryRecvError},
 };
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use zbus::{
-    MatchRule,
-    blocking::{Connection, MessageIterator, Proxy},
+    MatchRule, Message,
+    blocking::{Connection, MessageIterator, fdo::ObjectManagerProxy},
     message::Type,
-    zvariant::OwnedObjectPath,
+    zvariant::{OwnedObjectPath, OwnedValue, Value},
 };
 
-use crate::{ConnectivityState, NetworkState, SourceHealth, SourceId, StateUpdate, SystemUpdate};
+use crate::{
+    ConnectivityState, NetworkState, SourceHealth, SourceId, StateUpdate, SystemUpdate,
+    WifiCredentials, WifiSecurity,
+};
 
 use super::{SourceSupervisor, forward_blocking_iterator};
+use wifi::{Failure, Objects, Profile, ProfileKind, Settings};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ActiveConnection {
@@ -43,17 +48,50 @@ enum ConnectionKind {
     Other,
 }
 
-const NETWORK_MANAGER_DESTINATION: &str = "org.freedesktop.NetworkManager";
-const NETWORK_MANAGER_PATH: &str = "/org/freedesktop/NetworkManager";
-const NETWORK_MANAGER_INTERFACE: &str = "org.freedesktop.NetworkManager";
-const ACTIVE_CONNECTION_INTERFACE: &str = "org.freedesktop.NetworkManager.Connection.Active";
-const ACCESS_POINT_INTERFACE: &str = "org.freedesktop.NetworkManager.AccessPoint";
-const DEVICE_INTERFACE: &str = "org.freedesktop.NetworkManager.Device";
-
 const NETWORK_SIGNAL_QUEUE: usize = 32;
 const NETWORK_RESTART_DELAY: Duration = Duration::from_secs(1);
 const NETWORK_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const NETWORK_HISTORY_SAMPLES: usize = 60;
+/// Access points report strength changes in bursts, above all during a scan.
+const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+const SCAN_INTERVAL: Duration = Duration::from_secs(15);
+/// NetworkManager skips a scan right after another without reporting it.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(8);
+/// Covers NetworkManager's own sign-in and DHCP timeouts.
+const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetworkCommand {
+    SetScanning(bool),
+    Join {
+        id: String,
+        credentials: WifiCredentials,
+    },
+    Connect(String),
+    Disconnect(String),
+    CancelWifi,
+    Forget(String),
+    SetAutoconnect {
+        uuid: String,
+        enabled: bool,
+    },
+}
+
+#[derive(Clone)]
+pub struct NetworkControlClient {
+    worker: thread::Thread,
+    sender: Sender<NetworkCommand>,
+}
+
+impl NetworkControlClient {
+    pub fn send(&self, command: NetworkCommand) -> Result<()> {
+        self.sender
+            .send(command)
+            .context("Network controller is unavailable")?;
+        self.worker.unpark();
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NetworkCounters {
@@ -240,76 +278,14 @@ fn wifi_signal_icon(signal_percent: Option<u8>) -> &'static str {
     }
 }
 
-fn publish_network_snapshot(
-    sender: &Sender<StateUpdate>,
-    cancelled: &Arc<AtomicBool>,
-    state: &NetworkState,
-) -> Result<()> {
-    if sender
-        .send(StateUpdate::System(SystemUpdate::Network(state.clone())))
-        .is_err()
-    {
-        cancelled.store(true, Ordering::Relaxed);
-    }
-
-    Ok(())
-}
-
-fn read_network_state(connection: &Connection) -> Result<NetworkState> {
-    let manager = Proxy::new(
-        connection,
-        NETWORK_MANAGER_DESTINATION,
-        NETWORK_MANAGER_PATH,
-        NETWORK_MANAGER_INTERFACE,
-    )
-    .context("failed to build NetworkManager proxy")?;
-    let connectivity: u32 = manager
-        .get_property("Connectivity")
-        .context("failed to read NetworkManager Connectivity")?;
-    let capabilities = read_network_capabilities(connection, &manager)
-        .or_else(|_| read_network_capabilities_nmcli())?;
-    let wifi_enabled = capabilities
-        .wifi
-        .then(|| manager.get_property::<bool>("WirelessEnabled").ok())
-        .flatten();
-    let primary: OwnedObjectPath = manager
-        .get_property("PrimaryConnection")
-        .context("failed to read NetworkManager PrimaryConnection")?;
-    let active = read_active_connection(connection, primary.as_str())
-        .or_else(|_| read_network_state_nmcli())
-        .ok();
-
-    Ok(build_network_state(
-        connectivity,
-        wifi_enabled,
+fn network_state(objects: &Objects) -> NetworkState {
+    let capabilities = capabilities_from_device_types(&objects.device_types);
+    build_network_state(
+        objects.connectivity,
+        capabilities.wifi.then_some(objects.wireless_enabled),
         capabilities,
-        active.as_ref(),
-    ))
-}
-
-fn read_network_capabilities(
-    connection: &Connection,
-    manager: &Proxy<'_>,
-) -> Result<NetworkCapabilities> {
-    let devices: Vec<OwnedObjectPath> = manager
-        .call("GetDevices", &())
-        .context("failed to query NetworkManager devices")?;
-    let mut device_types = Vec::with_capacity(devices.len());
-    for path in devices {
-        let device = Proxy::new(
-            connection,
-            NETWORK_MANAGER_DESTINATION,
-            path.as_str(),
-            DEVICE_INTERFACE,
-        )
-        .with_context(|| format!("failed to build NetworkManager device proxy for {path}"))?;
-        device_types.push(
-            device
-                .get_property::<u32>("DeviceType")
-                .with_context(|| format!("failed to read NetworkManager device type for {path}"))?,
-        );
-    }
-    Ok(capabilities_from_device_types(&device_types))
+        primary_connection(objects).as_ref(),
+    )
 }
 
 fn capabilities_from_device_types(device_types: &[u32]) -> NetworkCapabilities {
@@ -319,159 +295,28 @@ fn capabilities_from_device_types(device_types: &[u32]) -> NetworkCapabilities {
     }
 }
 
-fn read_network_capabilities_nmcli() -> Result<NetworkCapabilities> {
-    let output = Command::new("nmcli")
-        .args(["-t", "-f", "TYPE", "device", "status"])
-        .output()
-        .context("failed to execute nmcli for device capabilities")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!("nmcli device capability query failed: {stderr}");
-    }
-    let stdout = String::from_utf8(output.stdout).context("nmcli output was not UTF-8")?;
-    Ok(parse_nmcli_capabilities(&stdout))
-}
-
-fn parse_nmcli_capabilities(text: &str) -> NetworkCapabilities {
-    NetworkCapabilities {
-        ethernet: text.lines().any(|line| line == "ethernet"),
-        wifi: text.lines().any(|line| line == "wifi"),
-    }
-}
-
-fn read_active_connection(connection: &Connection, path: &str) -> Result<ActiveConnection> {
-    if path == "/" {
-        bail!("NetworkManager does not have a primary connection");
-    }
-
-    let proxy = Proxy::new(
-        connection,
-        NETWORK_MANAGER_DESTINATION,
-        path,
-        ACTIVE_CONNECTION_INTERFACE,
-    )
-    .with_context(|| {
-        format!("failed to build NetworkManager active-connection proxy for {path}")
-    })?;
-    let kind = map_connection_kind(
-        &proxy
-            .get_property::<String>("Type")
-            .context("failed to read active connection Type")?,
-    );
-    let label = proxy
-        .get_property::<String>("Id")
-        .context("failed to read active connection Id")?;
-    let interface = read_active_interface(connection, &proxy).ok();
-
-    if kind != ConnectionKind::Wifi {
-        return Ok(ActiveConnection {
-            kind,
-            label: if label.trim().is_empty() {
-                None
-            } else {
-                Some(label)
-            },
-            signal_percent: None,
-            interface,
-        });
-    }
-
-    let specific: OwnedObjectPath = proxy
-        .get_property("SpecificObject")
-        .context("failed to read active connection SpecificObject")?;
-    let (ssid, signal_percent) =
-        read_access_point(connection, specific.as_str()).unwrap_or((normalize_label(&label), None));
-
-    Ok(ActiveConnection {
+fn primary_connection(objects: &Objects) -> Option<ActiveConnection> {
+    let active = objects
+        .active
+        .iter()
+        .find(|active| active.path == objects.primary)?;
+    let kind = map_connection_kind(&active.kind);
+    let access_point = objects
+        .access_points
+        .iter()
+        .find(|point| kind == ConnectionKind::Wifi && point.path == active.access_point);
+    Some(ActiveConnection {
         kind,
-        label: ssid.or_else(|| normalize_label(&label)),
-        signal_percent,
-        interface,
+        label: access_point
+            .and_then(|point| decode_ssid(&point.ssid))
+            .or_else(|| normalize_label(&active.id)),
+        signal_percent: access_point.map(|point| point.strength),
+        interface: active
+            .devices
+            .first()
+            .and_then(|device| objects.interfaces.get(device))
+            .cloned(),
     })
-}
-
-fn read_active_interface(connection: &Connection, active: &Proxy<'_>) -> Result<String> {
-    let devices: Vec<OwnedObjectPath> = active
-        .get_property("Devices")
-        .context("failed to read active connection devices")?;
-    let device = devices
-        .first()
-        .context("active connection did not expose a device")?;
-    Proxy::new(
-        connection,
-        NETWORK_MANAGER_DESTINATION,
-        device.as_str(),
-        DEVICE_INTERFACE,
-    )
-    .with_context(|| format!("failed to build NetworkManager device proxy for {device}"))?
-    .get_property::<String>("Interface")
-    .context("failed to read active network interface")
-}
-
-fn read_access_point(connection: &Connection, path: &str) -> Result<(Option<String>, Option<u8>)> {
-    if path == "/" {
-        bail!("wireless connection does not expose an access point path");
-    }
-
-    let proxy = Proxy::new(
-        connection,
-        NETWORK_MANAGER_DESTINATION,
-        path,
-        ACCESS_POINT_INTERFACE,
-    )
-    .with_context(|| format!("failed to build NetworkManager access-point proxy for {path}"))?;
-    let ssid: Vec<u8> = proxy
-        .get_property("Ssid")
-        .context("failed to read access point SSID")?;
-    let strength: u8 = proxy
-        .get_property("Strength")
-        .context("failed to read access point Strength")?;
-
-    Ok((decode_ssid(&ssid), Some(strength)))
-}
-
-fn read_network_state_nmcli() -> Result<ActiveConnection> {
-    let output = Command::new("nmcli")
-        .args([
-            "-t",
-            "-f",
-            "DEVICE,TYPE,STATE,CONNECTION,SIGNAL",
-            "device",
-            "status",
-        ])
-        .output()
-        .context("failed to execute nmcli for active connection fallback")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!("nmcli device status failed: {stderr}");
-    }
-
-    let stdout = String::from_utf8(output.stdout).context("nmcli output was not UTF-8")?;
-    for line in stdout.lines() {
-        let mut fields = line.split(':');
-        let interface = normalize_label(fields.next().unwrap_or_default());
-        let kind = match fields.next() {
-            Some("wifi") => ConnectionKind::Wifi,
-            Some("ethernet") => ConnectionKind::Ethernet,
-            Some(_) => ConnectionKind::Other,
-            None => continue,
-        };
-        let state = fields.next().unwrap_or_default();
-        if state != "connected" {
-            continue;
-        }
-
-        let label = normalize_label(fields.next().unwrap_or_default());
-        let signal_percent = fields.next().and_then(|field| field.parse::<u8>().ok());
-        return Ok(ActiveConnection {
-            kind,
-            label,
-            signal_percent,
-            interface,
-        });
-    }
-
-    bail!("nmcli did not report an active network connection")
 }
 
 fn map_connection_kind(value: &str) -> ConnectionKind {
@@ -500,8 +345,8 @@ fn decode_ssid(bytes: &[u8]) -> Option<String> {
 fn network_signal_stream(connection: &Connection) -> Result<MessageIterator> {
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
-        .sender(NETWORK_MANAGER_DESTINATION)?
-        .path_namespace(NETWORK_MANAGER_PATH)?
+        .sender(wifi::MANAGER)?
+        .path_namespace(wifi::MANAGER_PATH)?
         .build();
     MessageIterator::for_match_rule(rule, connection, Some(NETWORK_SIGNAL_QUEUE))
         .context("failed to subscribe to NetworkManager signals")
@@ -511,56 +356,620 @@ pub fn spawn_network_source(
     sender: Sender<StateUpdate>,
     cancelled: Arc<AtomicBool>,
     retry: Duration,
-) -> thread::JoinHandle<()> {
-    SourceSupervisor::spawn_with_retry(cancelled.clone(), NETWORK_RESTART_DELAY, retry, move || {
-        match run_network_worker(&sender, &cancelled) {
-            Ok(healthy) => Ok(healthy),
-            Err(error) => {
+) -> (NetworkControlClient, thread::JoinHandle<()>) {
+    let (command_sender, commands) = mpsc::channel();
+    let handle = SourceSupervisor::spawn_with_retry(
+        cancelled.clone(),
+        NETWORK_RESTART_DELAY,
+        retry,
+        move || {
+            run_network_controller(&sender, &commands, &cancelled).inspect_err(|error| {
                 let _ = sender.send(StateUpdate::Health {
                     source: SourceId::Network,
                     health: SourceHealth::Disconnected {
                         message: error.to_string(),
                     },
                 });
-                Err(error)
-            }
-        }
-    })
+            })
+        },
+    );
+    let client = NetworkControlClient {
+        sender: command_sender,
+        worker: handle.thread().clone(),
+    };
+    (client, handle)
 }
 
-fn run_network_worker(sender: &Sender<StateUpdate>, cancelled: &Arc<AtomicBool>) -> Result<bool> {
+/// An activation this controller started and still has to report on.
+#[derive(Debug)]
+struct Activation {
+    /// The network id, or the UUID of a VPN.
+    key: String,
+    /// `None` for a VPN.
+    security: Option<WifiSecurity>,
+    active: String,
+    device: Option<String>,
+    /// A profile created for this attempt. It stays in memory until the
+    /// connection works, so a wrong password never leaves one behind.
+    new_profile: Option<String>,
+    device_reason: Option<u32>,
+    /// Set once the activation is gone without a signal saying why.
+    missing_since: Option<Instant>,
+    deadline: Instant,
+}
+
+struct NetworkController<'a> {
+    connection: Connection,
+    sender: &'a Sender<StateUpdate>,
+    cancelled: &'a AtomicBool,
+    objects: Objects,
+    profiles: HashMap<String, (u64, Option<Profile>)>,
+    state: NetworkState,
+    sampler: TrafficSampler,
+    activations: Vec<Activation>,
+    errors: BTreeMap<String, Failure>,
+    error: Option<String>,
+    attempts: u64,
+    /// When to scan next, while the network page is open.
+    next_scan: Option<Instant>,
+    /// When the running scan started, and the device's `LastScan` before it.
+    scan: Option<(Instant, i64)>,
+}
+
+fn run_network_controller(
+    sender: &Sender<StateUpdate>,
+    commands: &Receiver<NetworkCommand>,
+    cancelled: &AtomicBool,
+) -> Result<bool> {
     let connection =
         Connection::system().context("failed to connect to system D-Bus for NetworkManager")?;
-    let signals = network_signal_stream(&connection)?;
-    let signal_events = forward_blocking_iterator(signals);
-
-    let mut state = read_network_state(&connection)?;
-    let mut sampler = TrafficSampler::default();
-    sampler.update(&mut state, true);
-    publish_network_snapshot(sender, cancelled, &state)?;
+    let signals = forward_blocking_iterator(network_signal_stream(&connection)?);
+    let mut controller = NetworkController {
+        connection,
+        sender,
+        cancelled,
+        objects: Objects::default(),
+        profiles: HashMap::new(),
+        state: NetworkState::default(),
+        sampler: TrafficSampler::default(),
+        activations: Vec::new(),
+        errors: BTreeMap::new(),
+        error: None,
+        attempts: 0,
+        next_scan: None,
+        scan: None,
+    };
+    controller.refresh()?;
+    controller.publish(true);
     let mut next_sample = Instant::now() + NETWORK_SAMPLE_INTERVAL;
+    let mut next_refresh = Instant::now();
+    let mut changed = false;
 
-    loop {
-        if cancelled.load(Ordering::Relaxed) {
-            return Ok(false);
+    while !cancelled.load(Ordering::Relaxed) {
+        let mut urgent = false;
+        while let Ok(command) = commands.try_recv() {
+            controller.handle_command(command);
+            urgent = true;
         }
-        match signal_events.recv_timeout(next_sample.saturating_duration_since(Instant::now())) {
-            Ok(Some(message)) => {
-                message.context("failed to receive NetworkManager signal")?;
-                state = read_network_state(&connection)?;
-                sampler.update(&mut state, false);
-                publish_network_snapshot(sender, cancelled, &state)?;
+        loop {
+            match signals.try_recv() {
+                Ok(Some(message)) => {
+                    let message = message.context("failed to receive NetworkManager signal")?;
+                    urgent |= controller.note_signal(&message);
+                    changed = true;
+                }
+                Ok(None) | Err(TryRecvError::Disconnected) => {
+                    bail!("NetworkManager signal stream closed unexpectedly");
+                }
+                Err(TryRecvError::Empty) => break,
             }
-            Ok(None) | Err(RecvTimeoutError::Disconnected) => {
-                return Err(anyhow!("NetworkManager signal stream closed unexpectedly"));
-            }
-            Err(RecvTimeoutError::Timeout) => {}
         }
         let now = Instant::now();
+        urgent |= controller.expire(now);
+        if urgent || (changed && now >= next_refresh) {
+            controller.refresh()?;
+            controller.publish(false);
+            changed = false;
+            next_refresh = now + REFRESH_INTERVAL;
+            // D-Bus calls can consume a wakeup, so look at the queues again.
+            continue;
+        }
         if now >= next_sample {
-            sampler.update(&mut state, true);
-            publish_network_snapshot(sender, cancelled, &state)?;
+            controller.publish(true);
             next_sample = now + NETWORK_SAMPLE_INTERVAL;
+        }
+        let wake = if changed {
+            next_refresh.min(next_sample)
+        } else {
+            next_sample
+        };
+        thread::park_timeout(wake.saturating_duration_since(Instant::now()));
+    }
+    for activation in std::mem::take(&mut controller.activations) {
+        if activation.new_profile.is_some() {
+            controller.abandon(activation);
+        }
+    }
+    Ok(false)
+}
+
+impl NetworkController<'_> {
+    fn call<B>(&self, path: &str, interface: &str, method: &str, body: &B) -> Result<Message>
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        self.connection
+            .call_method(Some(wifi::MANAGER), path, Some(interface), method, body)
+            .map_err(|error| match error {
+                // The error name only repeats the message in D-Bus terms.
+                zbus::Error::MethodError(_, Some(detail), _) => anyhow!(detail),
+                error => anyhow!(error),
+            })
+    }
+
+    fn handle_command(&mut self, command: NetworkCommand) {
+        self.error = None;
+        let (key, result) = match command {
+            NetworkCommand::SetScanning(enabled) => {
+                self.next_scan = enabled.then(Instant::now);
+                if !enabled {
+                    self.scan = None;
+                    // The page has shown these; a stale one would mislead later.
+                    self.errors.clear();
+                }
+                return;
+            }
+            NetworkCommand::Join { id, credentials } => {
+                let result = self.join(&id, &credentials);
+                if result.is_err() {
+                    self.attempts += 1;
+                }
+                (Some(id), result)
+            }
+            NetworkCommand::Connect(uuid) => {
+                let key = self
+                    .profile(&uuid)
+                    .map(|profile| profile.network_id().unwrap_or(uuid.clone()))
+                    .ok();
+                (key, self.connect(&uuid))
+            }
+            NetworkCommand::Disconnect(uuid) => (None, self.disconnect(&uuid)),
+            NetworkCommand::CancelWifi => {
+                self.cancel_wifi();
+                return;
+            }
+            NetworkCommand::Forget(uuid) => (None, self.forget(&uuid)),
+            NetworkCommand::SetAutoconnect { uuid, enabled } => {
+                (None, self.set_autoconnect(&uuid, enabled))
+            }
+        };
+        if let Err(error) = result {
+            let message = error.to_string();
+            match key {
+                Some(key) => {
+                    self.errors.insert(
+                        key,
+                        Failure {
+                            message,
+                            needs_password: false,
+                        },
+                    );
+                }
+                None => self.error = Some(message),
+            }
+        }
+    }
+
+    fn profile(&self, uuid: &str) -> Result<&Profile> {
+        self.profiles
+            .values()
+            .filter_map(|(_, profile)| profile.as_ref())
+            .find(|profile| profile.uuid == uuid)
+            .context("This network is no longer saved")
+    }
+
+    fn join(&mut self, id: &str, credentials: &WifiCredentials) -> Result<()> {
+        let saved = self
+            .state
+            .networks
+            .iter()
+            .find(|network| network.id == id)
+            .and_then(|network| network.saved.as_ref())
+            .map(|saved| saved.uuid.clone());
+        if let Some(uuid) = saved {
+            let WifiCredentials::Password(password) = credentials else {
+                bail!("This network is already saved");
+            };
+            let path = self.profile(&uuid)?.path.clone();
+            self.update_profile(&path, |settings| {
+                wifi::replace_password(settings, password.expose())
+            })?;
+            return self.connect(&uuid);
+        }
+
+        let point = self
+            .objects
+            .access_points
+            .iter()
+            .filter(|point| wifi::network_id(&point.ssid, point.security) == id)
+            .max_by_key(|point| point.strength)
+            .context("The network is out of range.")?
+            .clone();
+        let device = self.wifi_device()?;
+        let settings = wifi::join_settings(&point, credentials)?;
+        self.cancel_wifi();
+        self.errors.remove(id);
+        let (profile, active, _) = self
+            .call(
+                wifi::MANAGER_PATH,
+                wifi::MANAGER,
+                "AddAndActivateConnection2",
+                &(
+                    settings,
+                    OwnedObjectPath::try_from(device.as_str())?,
+                    OwnedObjectPath::try_from(point.path.as_str())?,
+                    HashMap::from([("persist", Value::from("memory"))]),
+                ),
+            )?
+            .body()
+            .deserialize::<(
+                OwnedObjectPath,
+                OwnedObjectPath,
+                HashMap<String, OwnedValue>,
+            )>()?;
+        self.activations.push(Activation {
+            key: id.to_string(),
+            security: Some(point.security),
+            active: active.to_string(),
+            device: Some(device),
+            new_profile: Some(profile.to_string()),
+            device_reason: None,
+            missing_since: None,
+            deadline: Instant::now() + ACTIVATION_TIMEOUT,
+        });
+        Ok(())
+    }
+
+    fn connect(&mut self, uuid: &str) -> Result<()> {
+        let profile = self.profile(uuid)?.clone();
+        let (key, security, device) = match &profile.kind {
+            ProfileKind::Wifi { ssid, security, .. } => (
+                wifi::network_id(ssid, *security),
+                Some(*security),
+                Some(self.wifi_device()?),
+            ),
+            ProfileKind::Vpn => (profile.uuid.clone(), None, None),
+        };
+        if security.is_some() {
+            self.cancel_wifi();
+        } else if self
+            .activations
+            .iter()
+            .any(|activation| activation.key == key)
+        {
+            return Ok(());
+        }
+        self.errors.remove(&key);
+        let active = self
+            .call(
+                wifi::MANAGER_PATH,
+                wifi::MANAGER,
+                "ActivateConnection",
+                &(
+                    OwnedObjectPath::try_from(profile.path.as_str())?,
+                    OwnedObjectPath::try_from(device.as_deref().unwrap_or("/"))?,
+                    OwnedObjectPath::try_from("/")?,
+                ),
+            )
+            .inspect_err(|_| self.attempts += u64::from(security.is_some()))?
+            .body()
+            .deserialize::<OwnedObjectPath>()?;
+        self.activations.push(Activation {
+            key,
+            security,
+            active: active.to_string(),
+            device,
+            new_profile: None,
+            device_reason: None,
+            missing_since: None,
+            deadline: Instant::now() + ACTIVATION_TIMEOUT,
+        });
+        Ok(())
+    }
+
+    fn wifi_device(&self) -> Result<String> {
+        self.objects
+            .wifi
+            .as_ref()
+            .map(|device| device.path.clone())
+            .context("Wi-Fi is unavailable")
+    }
+
+    fn disconnect(&mut self, uuid: &str) -> Result<()> {
+        let active = self
+            .objects
+            .active
+            .iter()
+            .find(|active| active.uuid == uuid)
+            .context("This network is no longer connected")?
+            .clone();
+        // Disconnecting the radio itself keeps NetworkManager from hopping
+        // straight to the next saved network, which is not what was asked for.
+        match (self.profile(uuid)?.network_id(), active.devices.first()) {
+            (Some(_), Some(device)) => self.call(device, wifi::DEVICE, "Disconnect", &())?,
+            _ => self.deactivate(&active.path)?,
+        };
+        Ok(())
+    }
+
+    fn deactivate(&self, active: &str) -> Result<Message> {
+        self.call(
+            wifi::MANAGER_PATH,
+            wifi::MANAGER,
+            "DeactivateConnection",
+            &(OwnedObjectPath::try_from(active)?,),
+        )
+    }
+
+    fn cancel_wifi(&mut self) {
+        let (wifi, other) = std::mem::take(&mut self.activations)
+            .into_iter()
+            .partition::<Vec<_>, _>(|activation| activation.security.is_some());
+        self.activations = other;
+        for activation in wifi {
+            self.attempts += 1;
+            self.abandon(activation);
+        }
+    }
+
+    fn abandon(&self, activation: Activation) {
+        // It may have ended by itself in the meantime, which is fine too.
+        let _ = self.deactivate(&activation.active);
+        if let Some(profile) = activation.new_profile {
+            let _ = self.call(&profile, wifi::PROFILE, "Delete", &());
+        }
+    }
+
+    fn forget(&mut self, uuid: &str) -> Result<()> {
+        let profile = self.profile(uuid)?.clone();
+        self.call(&profile.path, wifi::PROFILE, "Delete", &())?;
+        if let Some(id) = profile.network_id() {
+            self.errors.remove(&id);
+        }
+        Ok(())
+    }
+
+    fn set_autoconnect(&mut self, uuid: &str, enabled: bool) -> Result<()> {
+        let path = self.profile(uuid)?.path.clone();
+        self.update_profile(&path, |settings| {
+            wifi::set_autoconnect(settings, enabled);
+            Ok(())
+        })
+    }
+
+    /// NetworkManager keeps the stored secrets when an update carries none.
+    fn update_profile(
+        &self,
+        path: &str,
+        change: impl FnOnce(&mut Settings) -> Result<()>,
+    ) -> Result<()> {
+        let mut settings = self.read_settings(path)?;
+        change(&mut settings)?;
+        self.call(
+            path,
+            wifi::PROFILE,
+            "Update2",
+            &(settings, 0u32, HashMap::<&str, Value>::new()),
+        )?;
+        Ok(())
+    }
+
+    fn read_settings(&self, path: &str) -> Result<Settings> {
+        Ok(self
+            .call(path, wifi::PROFILE, "GetSettings", &())?
+            .body()
+            .deserialize()?)
+    }
+
+    /// Returns whether an attempt ended, so the result shows without delay.
+    fn note_signal(&mut self, message: &Message) -> bool {
+        let header = message.header();
+        if header
+            .member()
+            .is_none_or(|member| member != "StateChanged")
+        {
+            return false;
+        }
+        let (Some(path), Some(interface)) = (header.path(), header.interface()) else {
+            return false;
+        };
+        if interface == wifi::DEVICE {
+            let Ok((state, _, reason)) = message.body().deserialize::<(u32, u32, u32)>() else {
+                return false;
+            };
+            // Replacing or disconnecting a connection never reaches FAILED.
+            if state == 120 || (state == 110 && matches!(reason, 39 | 60)) {
+                for activation in &mut self.activations {
+                    if activation.device.as_deref() == Some(path.as_str()) {
+                        activation.device_reason = Some(reason);
+                    }
+                }
+            }
+        } else if interface == wifi::ACTIVE {
+            let Ok((state, reason)) = message.body().deserialize::<(u32, u32)>() else {
+                return false;
+            };
+            if matches!(state, wifi::ACTIVE_ACTIVATED | wifi::ACTIVE_DEACTIVATED)
+                && let Some(index) = self
+                    .activations
+                    .iter()
+                    .position(|activation| activation.active == path.as_str())
+            {
+                let activation = self.activations.remove(index);
+                self.finish(activation, state == wifi::ACTIVE_ACTIVATED, reason);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn finish(&mut self, activation: Activation, connected: bool, reason: u32) {
+        self.attempts += u64::from(activation.security.is_some());
+        if connected {
+            self.errors.remove(&activation.key);
+            if let Some(profile) = activation.new_profile
+                && let Err(error) = self.call(&profile, wifi::PROFILE, "Save", &())
+            {
+                self.error = Some(format!("Connected, but not saved: {error}"));
+            }
+            return;
+        }
+        if let Some(failure) = wifi::failure(activation.security, activation.device_reason, reason)
+        {
+            self.errors.insert(activation.key, failure);
+        }
+        if let Some(profile) = activation.new_profile {
+            let _ = self.call(&profile, wifi::PROFILE, "Delete", &());
+        }
+    }
+
+    /// Handle everything that is due by time instead of by signal.
+    fn expire(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if let Some((started, _)) = self.scan
+            && now >= started + SCAN_TIMEOUT
+        {
+            self.scan = None;
+            changed = true;
+        }
+        if self.next_scan.is_some_and(|at| now >= at) {
+            self.next_scan = Some(now + SCAN_INTERVAL);
+            if let Some(device) = self.objects.wifi.clone()
+                && self.objects.wireless_enabled
+                // NetworkManager refuses while it is connecting or scanned a
+                // moment ago. Its current list is still good then.
+                && self
+                    .call(
+                        &device.path,
+                        wifi::WIRELESS,
+                        "RequestScan",
+                        &(HashMap::<&str, Value>::new(),),
+                    )
+                    .is_ok()
+            {
+                self.scan = Some((now, device.last_scan));
+            }
+            changed = true;
+        }
+        let (due, waiting) = std::mem::take(&mut self.activations)
+            .into_iter()
+            .partition::<Vec<_>, _>(|activation| {
+                now >= activation.deadline
+                    || activation
+                        .missing_since
+                        .is_some_and(|since| now >= since + Duration::from_secs(1))
+            });
+        self.activations = waiting;
+        for activation in due {
+            changed = true;
+            let _ = self.deactivate(&activation.active);
+            // NM_ACTIVE_CONNECTION_STATE_REASON_CONNECT_TIMEOUT or UNKNOWN
+            let reason = if activation.missing_since.is_some() {
+                0
+            } else {
+                6
+            };
+            self.finish(activation, false, reason);
+        }
+        changed
+    }
+
+    fn refresh(&mut self) -> Result<()> {
+        let managed = ObjectManagerProxy::new(&self.connection, wifi::MANAGER, "/org/freedesktop")
+            .and_then(|proxy| proxy.get_managed_objects().map_err(Into::into))
+            .context("failed to read NetworkManager objects")?;
+        self.objects = wifi::parse_objects(&managed);
+
+        let current = self.objects.profiles.clone();
+        self.profiles
+            .retain(|path, _| current.iter().any(|(other, _)| other == path));
+        for (path, version) in current {
+            if self
+                .profiles
+                .get(&path)
+                .is_some_and(|(known, _)| *known == version)
+            {
+                continue;
+            }
+            // A profile can disappear in between, or belong to another user.
+            let profile = self
+                .read_settings(&path)
+                .ok()
+                .and_then(|settings| wifi::parse_profile(&path, &settings));
+            self.profiles.insert(path, (version, profile));
+        }
+
+        for activation in &mut self.activations {
+            activation.missing_since = if self
+                .objects
+                .active
+                .iter()
+                .any(|active| active.path == activation.active)
+            {
+                None
+            } else {
+                activation.missing_since.or_else(|| Some(Instant::now()))
+            };
+        }
+        if let (Some((_, before)), Some(device)) = (self.scan, &self.objects.wifi)
+            && device.last_scan != before
+        {
+            self.scan = None;
+        }
+
+        let profiles = self
+            .profiles
+            .values()
+            .filter_map(|(_, profile)| profile.clone())
+            .collect::<Vec<_>>();
+        let joining = self
+            .activations
+            .iter()
+            .filter_map(|activation| activation.new_profile.clone())
+            .collect::<HashSet<_>>();
+        let connecting = self
+            .activations
+            .iter()
+            .map(|activation| activation.key.clone())
+            .collect::<HashSet<_>>();
+        let mut state = network_state(&self.objects);
+        if state.wifi_enabled == Some(true) {
+            state.networks = wifi::wifi_networks(
+                &self.objects,
+                &profiles,
+                &joining,
+                &connecting,
+                &self.errors,
+            );
+        }
+        state.vpns = wifi::vpns(&self.objects, &profiles, &connecting, &self.errors);
+        state.scanning = self.scan.is_some();
+        state.wifi_attempts = self.attempts;
+        state.error = self.error.clone();
+        self.state = state;
+        Ok(())
+    }
+
+    fn publish(&mut self, sample: bool) {
+        self.sampler.update(&mut self.state, sample);
+        if self
+            .sender
+            .send(StateUpdate::System(SystemUpdate::Network(
+                self.state.clone(),
+            )))
+            .is_err()
+        {
+            self.cancelled.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -570,7 +979,7 @@ mod tests {
     use super::{
         ActiveConnection, ConnectionKind, NETWORK_HISTORY_SAMPLES, NetworkCapabilities,
         NetworkCounters, TrafficSampler, build_network_state, capabilities_from_device_types,
-        map_connectivity_state, parse_nmcli_capabilities, push_sample,
+        map_connectivity_state, push_sample,
     };
     use crate::{ConnectivityState, NetworkState};
     use std::collections::VecDeque;
@@ -654,17 +1063,6 @@ mod tests {
         assert_eq!(
             capabilities_from_device_types(&[]),
             NetworkCapabilities::default()
-        );
-    }
-
-    #[test]
-    fn nmcli_capability_fallback_reads_all_devices_not_only_active_ones() {
-        assert_eq!(
-            parse_nmcli_capabilities("ethernet\nwifi\nloopback\n"),
-            NetworkCapabilities {
-                wifi: true,
-                ethernet: true,
-            }
         );
     }
 

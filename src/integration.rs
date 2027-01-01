@@ -131,6 +131,41 @@ pub fn intent_for_context_action(
             }
             ActionIntent::SetWifiEnabled { enabled }
         }
+        ContextAction::ConnectNetwork { uuid } => {
+            let network = &system.network;
+            if !network.networks.iter().any(|network| {
+                !network.connected
+                    && network.signal.is_some()
+                    && network
+                        .saved
+                        .as_ref()
+                        .is_some_and(|saved| saved.uuid == uuid)
+            }) && !network
+                .vpns
+                .iter()
+                .any(|vpn| vpn.uuid == uuid && !vpn.connected)
+            {
+                bail!("network is no longer available to connect");
+            }
+            ActionIntent::ConnectNetwork { uuid }
+        }
+        ContextAction::DisconnectNetwork { uuid } => {
+            let network = &system.network;
+            if !network.networks.iter().any(|network| {
+                network.connected
+                    && network
+                        .saved
+                        .as_ref()
+                        .is_some_and(|saved| saved.uuid == uuid)
+            }) && !network
+                .vpns
+                .iter()
+                .any(|vpn| vpn.uuid == uuid && vpn.connected)
+            {
+                bail!("network is no longer connected");
+            }
+            ActionIntent::DisconnectNetwork { uuid }
+        }
         ContextAction::SetBluetoothPowered { powered } => {
             if !system.bluetooth.available {
                 bail!("Bluetooth is not available on this system");
@@ -328,6 +363,53 @@ fn network_snapshot(snapshot: &BarSnapshot) -> ContextSnapshot {
             None,
             ContextAction::SetWifiEnabled { enabled: !enabled },
         ));
+    }
+    for network in &state.networks {
+        // Retrying a rejected password cannot work from here.
+        let Some(saved) = network.saved.as_ref().filter(|_| {
+            network.operation.is_none()
+                && (network.connected || (network.signal.is_some() && !network.needs_password))
+        }) else {
+            continue;
+        };
+        let uuid = saved.uuid.clone();
+        actions.push(if network.connected {
+            action(
+                format!("Disconnect from {}", network.ssid),
+                "Connected Wi-Fi network",
+                "network-wireless-symbolic",
+                None,
+                ContextAction::DisconnectNetwork { uuid },
+            )
+        } else {
+            action(
+                format!("Connect to {}", network.ssid),
+                "Saved Wi-Fi network in range",
+                "network-wireless-symbolic",
+                None,
+                ContextAction::ConnectNetwork { uuid },
+            )
+        });
+    }
+    for vpn in state.vpns.iter().filter(|vpn| vpn.operation.is_none()) {
+        let uuid = vpn.uuid.clone();
+        actions.push(if vpn.connected {
+            action(
+                format!("Disconnect VPN {}", vpn.name),
+                "VPN is connected",
+                "network-vpn-symbolic",
+                None,
+                ContextAction::DisconnectNetwork { uuid },
+            )
+        } else {
+            action(
+                format!("Connect VPN {}", vpn.name),
+                "VPN is off",
+                "network-vpn-symbolic",
+                None,
+                ContextAction::ConnectNetwork { uuid },
+            )
+        });
     }
     let detail = state
         .interface
@@ -759,6 +841,63 @@ mod tests {
         ActionIntent, AudioOutputState, ConnectivityState, ContextAction, DesktopContext,
         KeyboardLayoutOption, Notification, NotificationUrgency, PowerProfile, TimerState,
     };
+
+    #[test]
+    fn network_actions_offer_saved_networks_in_range_and_vpns() {
+        let network = |ssid: &str, signal, connected| crate::WifiNetworkState {
+            ssid: ssid.into(),
+            signal,
+            connected,
+            saved: Some(crate::SavedNetworkState {
+                uuid: format!("{ssid}-uuid"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut snapshot = crate::BarSnapshot::default();
+        snapshot.system.network.networks = vec![
+            network("Home", Some(4), true),
+            network("Office", Some(2), false),
+            network("Cabin", None, false),
+            crate::WifiNetworkState {
+                needs_password: true,
+                ..network("Changed", Some(3), false)
+            },
+            crate::WifiNetworkState {
+                saved: None,
+                ..network("Neighbour", Some(3), false)
+            },
+        ];
+        snapshot.system.network.vpns = vec![crate::VpnState {
+            uuid: "vpn".into(),
+            name: "Work".into(),
+            ..Default::default()
+        }];
+        let actions = context_snapshot(&snapshot, DesktopContext::Network).actions;
+        assert_eq!(
+            actions
+                .iter()
+                .map(|action| action.title.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Disconnect from Home",
+                "Connect to Office",
+                "Connect VPN Work"
+            ]
+        );
+        for action in actions {
+            intent_for_context_action(&snapshot, action.action).unwrap();
+        }
+        for (uuid, connect) in [("Cabin-uuid", true), ("Home-uuid", true), ("vpn", false)] {
+            let uuid = uuid.to_string();
+            let action = if connect {
+                ContextAction::ConnectNetwork { uuid }
+            } else {
+                ContextAction::DisconnectNetwork { uuid }
+            };
+            assert!(intent_for_context_action(&snapshot, action).is_err());
+        }
+    }
 
     #[test]
     fn lockscreen_snapshot_exposes_context_without_notification_bodies() {

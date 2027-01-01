@@ -31,7 +31,7 @@ pub use calendar::{
     spawn_calendar_agenda_source, spawn_calendar_source,
 };
 pub use media::spawn_media_source;
-pub use network::spawn_network_source;
+pub use network::{NetworkCommand, NetworkControlClient, spawn_network_source};
 pub use power::{battery_severity, spawn_power_source};
 pub use resources::{read_proc_sample, spawn_resource_source};
 

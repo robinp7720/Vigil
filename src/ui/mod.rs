@@ -728,6 +728,11 @@ fn start_runtime(config: AppConfig, config_path: &Path) -> Result<(UiRuntime, Ru
         Arc::clone(&cancelled),
         Duration::from_secs(config.retry_backoff.bluetooth_seconds),
     );
+    let (network, network_join) = spawn_network_source(
+        state_tx.clone(),
+        Arc::clone(&cancelled),
+        Duration::from_secs(config.retry_backoff.network_seconds),
+    );
     let mut joins = vec![
         state_relay,
         spawn_compositor_worker(
@@ -743,11 +748,7 @@ fn start_runtime(config: AppConfig, config_path: &Path) -> Result<(UiRuntime, Ru
             Arc::clone(&cancelled),
             Duration::from_secs(config.retry_backoff.power_seconds),
         ),
-        spawn_network_source(
-            state_tx.clone(),
-            Arc::clone(&cancelled),
-            Duration::from_secs(config.retry_backoff.network_seconds),
-        ),
+        network_join,
         bluetooth_join,
         spawn_audio_source(state_tx.clone(), Arc::clone(&cancelled)),
         spawn_brightness_source(
@@ -824,7 +825,8 @@ fn start_runtime(config: AppConfig, config_path: &Path) -> Result<(UiRuntime, Ru
     let activity_tracker = ActivityTracker::new(config.thresholds.work_completed_seconds);
 
     let router = ActionRouter::new(
-        SystemActionBackend::from_env(bluetooth, timers)?.with_cancellation(cancelled.clone()),
+        SystemActionBackend::from_env(bluetooth, network, timers)?
+            .with_cancellation(cancelled.clone()),
     );
     let power_profile = router.power_profile_state();
     let (completion_tx, completion_rx, completion_relay) =
