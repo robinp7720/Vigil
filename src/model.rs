@@ -968,6 +968,8 @@ pub enum ActionIntent {
     OpenWindowSearch {
         output: String,
     },
+    /// Open the desktop's settings app, when one is installed.
+    OpenSettings,
     OpenContextQuery {
         context: DesktopContext,
         output: String,

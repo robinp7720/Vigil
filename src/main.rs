@@ -24,6 +24,11 @@ enum Command {
         #[command(subcommand)]
         command: TimerCommand,
     },
+    /// Read or change this machine's overrides for config.toml as JSON.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
     /// Manage locally learned routines (requires the running Vigil service).
     Routines {
         #[command(subcommand)]
@@ -86,6 +91,17 @@ enum TimerCommand {
         id: String,
     },
     List,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum ConfigCommand {
+    /// Print the settings, the overrides and any sections awaiting a restart.
+    Show,
+    /// Merge a JSON patch into the overrides and reload Vigil.
+    /// `null` restores the value from config.toml.
+    Set { patch: String },
+    /// Remove every override and reload Vigil.
+    Reset,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -205,6 +221,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             let response = vigil::ControlClient::new()?.send(&request)?;
             handle_control_response(response)
         }
+        Some(Command::Config { command }) => handle_config_command(command, &cli.config),
         Some(Command::Activity { command }) => handle_activity_command(command, &cli.config),
         Some(Command::Lockscreen { command }) => {
             let request = match command {
@@ -326,6 +343,30 @@ fn activity_request(command: ActivityCommand, now_epoch: i64) -> Result<vigil::C
     })
 }
 
+/// A saved change is reported even if the running bar could not load it, so a
+/// settings app can tell "not saved" (an error) from "saved but not applied".
+fn handle_config_command(command: ConfigCommand, config_path: &Path) -> Result<()> {
+    let check = matches!(command, ConfigCommand::Show);
+    match command {
+        ConfigCommand::Show => {}
+        ConfigCommand::Set { patch } => vigil::overrides::set(config_path, &patch)?,
+        ConfigCommand::Reset => vigil::overrides::reset(config_path)?,
+    }
+    let response = vigil::ControlClient::new()
+        .and_then(|client| client.send(&vigil::ControlRequest::ConfigReload { check }));
+    let (restart_required, reload_error) = match response {
+        Ok(vigil::ControlResponse::ConfigReload { restart_required }) => (restart_required, None),
+        Ok(vigil::ControlResponse::Error { message }) => (Vec::new(), Some(message)),
+        Ok(_) => (Vec::new(), Some("unexpected reply from Vigil".to_string())),
+        Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+    };
+    let mut view = serde_json::to_value(vigil::overrides::show(config_path)?)?;
+    view["restart_required"] = restart_required.into();
+    view["reload_error"] = reload_error.into();
+    println!("{view}");
+    Ok(())
+}
+
 fn handle_activity_command(command: ActivityCommand, config_path: &Path) -> Result<()> {
     match command {
         ActivityCommand::ShellRules => print_activity_shell_rules(config_path),
@@ -338,7 +379,7 @@ fn handle_activity_command(command: ActivityCommand, config_path: &Path) -> Resu
 }
 
 fn print_activity_shell_rules(config_path: &Path) -> Result<()> {
-    let config = vigil::AppConfig::load(config_path)?;
+    let config = vigil::AppConfig::load_or_base(config_path)?;
     let payload = encode_activity_shell_rules(&config.command_activity.allowlist)?;
     std::io::stdout().write_all(&payload)?;
     Ok(())

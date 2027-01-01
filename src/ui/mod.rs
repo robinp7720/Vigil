@@ -37,13 +37,12 @@ use crate::swipe::SwipeFeed;
 use crate::{
     ActionCompletion, ActionRequest, ActionResult, ActionRouter, ActivityStatus, ActivityTracker,
     ActivityUpdate, AppConfig, CalendarMonthRequest, CommandActivity, ContextAction,
-    ControlRequest, ControlResponse, ControlSocket, NotificationControl, ReloadStatus,
-    SourceHealth, SourceId, StateStore, StateUpdate, SuggestionEngine, SystemActionBackend,
-    SystemUpdate, TimerStore, context_snapshots, detect_compositor, intent_for_context_action,
-    reload_runtime_config, spawn_action_worker, spawn_audio_source, spawn_bluetooth_source,
-    spawn_brightness_source, spawn_calendar_agenda_source, spawn_clock_source, spawn_media_source,
-    spawn_network_source, spawn_notification_server, spawn_power_source, spawn_resource_source,
-    timers::TimerController,
+    ControlRequest, ControlResponse, ControlSocket, NotificationControl, SourceHealth, SourceId,
+    StateStore, StateUpdate, SuggestionEngine, SystemActionBackend, SystemUpdate, TimerStore,
+    context_snapshots, detect_compositor, intent_for_context_action, reload_runtime_config,
+    spawn_action_worker, spawn_audio_source, spawn_bluetooth_source, spawn_brightness_source,
+    spawn_calendar_agenda_source, spawn_clock_source, spawn_media_source, spawn_network_source,
+    spawn_notification_server, spawn_power_source, spawn_resource_source, timers::TimerController,
 };
 
 pub use surface::{PrimarySurface, ReducedSurface, SurfaceRegistry, surface_specs};
@@ -138,7 +137,7 @@ impl BarApplication {
 }
 
 pub fn run_preview(config_path: &Path, scenario: &str) -> Result<()> {
-    let config = AppConfig::load(config_path)?;
+    let config = AppConfig::load_or_base(config_path)?;
     stage::configure(config.style);
     let application = gtk::Application::builder()
         .application_id("me.robindecker.Vigil.Preview")
@@ -1130,6 +1129,7 @@ fn handle_control_request(
             Ok(ControlResponse::Accepted)
         }
         request @ (ControlRequest::RoutinesClear
+        | ControlRequest::ConfigReload { .. }
         | ControlRequest::ContextGet { .. }
         | ControlRequest::ContextExecute { .. }
         | ControlRequest::ControlCenterOpen { .. }
@@ -1207,6 +1207,24 @@ fn drain_control_requests(runtime: &mut UiRuntime) {
                     Ok(()) => ControlResponse::Accepted,
                     Err(error) => ControlResponse::Error {
                         message: format!("failed to clear routine history: {error:#}"),
+                    },
+                };
+                let _ = request.response_tx.send(response);
+            }
+            ControlRequest::ConfigReload { check } => {
+                let response = match AppConfig::load(&runtime.config_path) {
+                    Ok(next) => {
+                        if !check {
+                            RELOAD_REQUESTED.store(true, Ordering::Relaxed);
+                            let _ = runtime.update_waker.send(&[1]);
+                        }
+                        ControlResponse::ConfigReload {
+                            restart_required: reload_runtime_config(&runtime.config, next)
+                                .restart_required,
+                        }
+                    }
+                    Err(error) => ControlResponse::Error {
+                        message: format!("{error:#}"),
                     },
                 };
                 let _ = request.response_tx.send(response);
@@ -1394,48 +1412,42 @@ fn handle_reload_request(
         return false;
     }
 
-    match AppConfig::load(&runtime.config_path) {
-        Ok(next) => match reload_runtime_config(&runtime.config, next) {
-            crate::RuntimeConfigReload {
-                config,
-                status: ReloadStatus::Applied,
-            } => {
-                let threshold_changed = runtime.config.thresholds.work_completed_seconds
-                    != config.thresholds.work_completed_seconds;
-                runtime.config = config;
-                if threshold_changed {
-                    let activities = runtime
-                        .activity_tracker
-                        .snapshot()
-                        .items
-                        .into_values()
-                        .collect::<Vec<_>>();
-                    let mut tracker =
-                        ActivityTracker::new(runtime.config.thresholds.work_completed_seconds);
-                    let _ = tracker.apply(ActivityUpdate::Snapshot(activities), now_epoch);
-                    runtime.activity_tracker = tracker;
-                }
-                if let Some(display) = display
-                    && let Err(error) =
-                        refresh_theme_provider(display, &runtime.config_path, theme_provider)
-                {
-                    warn!("theme reload failed: {error:#}");
-                }
-                true
-            }
-            crate::RuntimeConfigReload {
-                status: ReloadStatus::RestartRequired { reasons },
-                ..
-            } => {
-                warn!("config reload requires restart: {}", reasons.join(", "));
-                false
-            }
-        },
+    // Generated colors must update even while config.toml has an error.
+    if let Some(display) = display
+        && let Err(error) = refresh_theme_provider(display, &runtime.config_path, theme_provider)
+    {
+        warn!("theme reload failed: {error:#}");
+    }
+
+    let next = match AppConfig::load(&runtime.config_path) {
+        Ok(next) => next,
         Err(error) => {
             warn!("config reload rejected: {error:#}");
-            false
+            return false;
         }
+    };
+    let reload = reload_runtime_config(&runtime.config, next);
+    if !reload.restart_required.is_empty() {
+        warn!(
+            "restart Vigil to apply changes to: {}",
+            reload.restart_required.join(", ")
+        );
     }
+    let threshold_changed = runtime.config.thresholds.work_completed_seconds
+        != reload.config.thresholds.work_completed_seconds;
+    runtime.config = reload.config;
+    if threshold_changed {
+        let activities = runtime
+            .activity_tracker
+            .snapshot()
+            .items
+            .into_values()
+            .collect::<Vec<_>>();
+        let mut tracker = ActivityTracker::new(runtime.config.thresholds.work_completed_seconds);
+        let _ = tracker.apply(ActivityUpdate::Snapshot(activities), now_epoch);
+        runtime.activity_tracker = tracker;
+    }
+    true
 }
 
 fn refresh_theme_provider(

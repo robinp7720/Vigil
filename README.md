@@ -121,14 +121,31 @@ module to hide it. Unsupported reduced modules produce a configuration error.
 Send SIGHUP to reload the output choice, module lists, thresholds, experience,
 routines, `style.css` and optional `colors.css`. Restart after changing geometry
 in `[style]`, locale, freshness, retry delays, command rules or notification
-settings. If any change requires a restart, the entire current configuration
-stays active until restart. The Zsh hook rereads changed command rules on the
+settings. Other changes in the same reload apply immediately, and the log names
+the sections waiting for a restart. The Zsh hook rereads changed command rules on the
 next command. Start a new shell after installing an updated hook.
 
 ```sh
 systemctl --user kill --kill-whom=main --signal=HUP vigil.service
 systemctl --user restart vigil.service
 ```
+
+Settings for one machine can live in `config.local.toml` beside the main config.
+It takes precedence key by key, and lists are replaced whole. Vigil can edit it
+without touching your comments in `config.toml`:
+
+```sh
+vigil config set '{"experience":{"motion":"calm"}}'
+vigil config set '{"experience":{"motion":null}}'  # back to config.toml
+vigil config show
+vigil config reset
+```
+
+Each command prints JSON with the effective settings, the overrides and any
+sections in `restart_required`. `reload_error` means the change was saved but the
+running bar did not load it. Invalid changes are not saved. If the file becomes
+invalid later, Vigil logs a warning and uses `config.toml` alone. Quick Settings
+shows a settings button when a `shell-settings` program is installed.
 
 The next event refreshes at most two minutes apart under the default policy.
 Monthly agenda queries run only while the calendar is visible. Cached responses

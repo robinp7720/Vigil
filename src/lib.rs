@@ -7,6 +7,7 @@ pub mod integration;
 pub mod ipc;
 pub mod model;
 pub mod notifications;
+pub mod overrides;
 mod process;
 pub mod sources;
 pub mod state;
@@ -31,9 +32,8 @@ pub use compositor::{
 };
 pub use config::{
     AmbientMotion, AppConfig, CommandActivityConfig, CommandRule, ExperienceConfig,
-    FreshnessConfig, ModuleConfig, ModuleName, MotionStyle, NotificationConfig, ReloadStatus,
-    RoutineConfig, RoutineContextDetail, RuntimeConfigReload, ThresholdConfig,
-    reload_runtime_config,
+    FreshnessConfig, ModuleConfig, ModuleName, MotionStyle, NotificationConfig, RoutineConfig,
+    RoutineContextDetail, RuntimeConfigReload, ThresholdConfig, reload_runtime_config,
 };
 pub use context::{ContextCard, ContextTier, Dismissals, select_context};
 pub use integration::{
@@ -109,6 +109,7 @@ pub fn run_test_control_server(requests: usize) -> Result<()> {
                 Ok(ControlResponse::Accepted)
             }
             ControlRequest::RoutinesClear
+            | ControlRequest::ConfigReload { .. }
             | ControlRequest::ContextGet { .. }
             | ControlRequest::ContextExecute { .. }
             | ControlRequest::ControlCenterOpen { .. }
@@ -136,7 +137,7 @@ pub fn run_test_control_server(requests: usize) -> Result<()> {
 }
 
 pub fn run(config_path: &Path) -> Result<()> {
-    let config = AppConfig::load(config_path)?;
+    let config = AppConfig::load_or_base(config_path)?;
     startup(&config)?;
     BarApplication::new(config, config_path)?.run();
     Ok(())

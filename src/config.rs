@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::overrides;
+
 #[derive(Debug, Error)]
 enum ConfigError {
     #[error("{0}")]
@@ -47,14 +49,35 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Read the config with its machine-local overrides applied.
     pub fn load(path: &Path) -> Result<AppConfig> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        Self::from_toml(&text)
+        let mut table = read_table(path)?;
+        overlay(&mut table, overrides::read(path)?);
+        Self::from_table(table)
+    }
+
+    /// Overrides are written by a settings app and can go stale when the main
+    /// config changes. They must never keep the bar from starting.
+    pub fn load_or_base(path: &Path) -> Result<AppConfig> {
+        Self::load(path).or_else(|error| {
+            if !overrides::path(path).exists() {
+                return Err(error);
+            }
+            let base = Self::load_base(path)?;
+            tracing::warn!("ignoring {}: {error:#}", overrides::path(path).display());
+            Ok(base)
+        })
+    }
+
+    pub fn load_base(path: &Path) -> Result<AppConfig> {
+        Self::from_table(read_table(path)?)
     }
 
     pub fn from_toml(text: &str) -> Result<AppConfig> {
-        let mut table = text.parse::<toml::Table>()?;
+        Self::from_table(text.parse()?)
+    }
+
+    pub(crate) fn from_table(mut table: toml::Table) -> Result<AppConfig> {
         // Event-driven inputs explicitly report disconnects. Older examples
         // advertised unused expiry knobs, so accept and identify them on load.
         for (section, keys) in [
@@ -220,50 +243,54 @@ impl AppConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RuntimeConfigReload {
-    pub config: AppConfig,
-    pub status: ReloadStatus,
+pub(crate) fn read_table(path: &Path) -> Result<toml::Table> {
+    std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?
+        .parse()
+        .with_context(|| format!("failed to parse {}", path.display()))
+}
+
+/// Merge tables key by key. Any other value, including a list, is replaced.
+pub(crate) fn overlay(base: &mut toml::Table, overrides: toml::Table) {
+    for (key, value) in overrides {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base)), toml::Value::Table(value)) => overlay(base, value),
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ReloadStatus {
-    Applied,
-    RestartRequired { reasons: Vec<String> },
+pub struct RuntimeConfigReload {
+    /// The next config, keeping the current value of sections that need a restart.
+    pub config: AppConfig,
+    pub restart_required: Vec<String>,
 }
 
 pub fn reload_runtime_config(current: &AppConfig, next: AppConfig) -> RuntimeConfigReload {
-    let mut reasons = Vec::new();
-
-    if current.locale != next.locale {
-        reasons.push("locale changes require restart".to_string());
+    let mut config = next;
+    let mut restart_required = Vec::new();
+    macro_rules! keep_until_restart {
+        ($($section:ident),*) => {$(
+            if config.$section != current.$section {
+                restart_required.push(stringify!($section).to_string());
+                config.$section = current.$section.clone();
+            }
+        )*};
     }
-    if current.style != next.style {
-        reasons.push("style geometry changes require restart".to_string());
-    }
-    if current.freshness != next.freshness {
-        reasons.push("freshness changes require restart".to_string());
-    }
-    if current.retry_backoff != next.retry_backoff {
-        reasons.push("retry_backoff changes require restart".to_string());
-    }
-    if current.command_activity != next.command_activity {
-        reasons.push("command_activity changes require restart".to_string());
-    }
-    if current.notifications != next.notifications {
-        reasons.push("notification changes require restart".to_string());
-    }
-
-    if reasons.is_empty() {
-        RuntimeConfigReload {
-            config: next,
-            status: ReloadStatus::Applied,
-        }
-    } else {
-        RuntimeConfigReload {
-            config: current.clone(),
-            status: ReloadStatus::RestartRequired { reasons },
-        }
+    keep_until_restart!(
+        locale,
+        style,
+        freshness,
+        retry_backoff,
+        command_activity,
+        notifications
+    );
+    RuntimeConfigReload {
+        config,
+        restart_required,
     }
 }
 
@@ -580,7 +607,7 @@ fn validate_positive(path: &str, value: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AmbientMotion, AppConfig, ModuleName, MotionStyle, ReloadStatus, RoutineContextDetail,
+        AmbientMotion, AppConfig, ModuleName, MotionStyle, RoutineContextDetail,
         reload_runtime_config,
     };
 
@@ -598,10 +625,7 @@ mod tests {
         assert!(AppConfig::from_toml("[style]\npanel_radius = -1").is_err());
         assert!(AppConfig::from_toml("[style]\nsurface_margin = 257").is_err());
         let reload = super::reload_runtime_config(&default, attached);
-        assert!(matches!(
-            reload.status,
-            ReloadStatus::RestartRequired { .. }
-        ));
+        assert_eq!(reload.restart_required, ["style"]);
         assert_eq!(reload.config.style, default.style);
     }
 
@@ -649,7 +673,7 @@ mod tests {
         );
         assert!(AppConfig::from_toml("[freshness]\nnetwork_second = 10").is_err());
         assert!(AppConfig::from_toml("[modules]\nreduced = ['network']").is_err());
-        assert!(matches!(
+        assert_eq!(
             reload_runtime_config(
                 &config,
                 AppConfig {
@@ -657,9 +681,9 @@ mod tests {
                     ..config.clone()
                 }
             )
-            .status,
-            ReloadStatus::RestartRequired { .. }
-        ));
+            .restart_required,
+            ["locale"]
+        );
     }
 
     #[test]
@@ -695,28 +719,28 @@ mod tests {
         let reloaded = reload_runtime_config(&current, next.clone());
 
         assert_eq!(reloaded.config, next);
-        assert_eq!(reloaded.status, ReloadStatus::Applied);
+        assert!(reloaded.restart_required.is_empty());
     }
 
     #[test]
-    fn reload_runtime_config_rejects_process_level_changes_and_preserves_current_config() {
+    fn reload_runtime_config_applies_live_sections_beside_ones_needing_a_restart() {
         let current = AppConfig::default();
         let mut next = current.clone();
         next.thresholds.battery_low_percent = 12;
         next.freshness.power_seconds = 5;
+        next.notifications.sound = false;
 
-        let reloaded = reload_runtime_config(&current, next);
+        let reloaded = reload_runtime_config(&current, next.clone());
 
-        assert_eq!(reloaded.config, current);
-        match reloaded.status {
-            ReloadStatus::RestartRequired { reasons } => {
-                assert!(
-                    reasons
-                        .iter()
-                        .any(|reason: &String| reason.contains("freshness"))
-                );
-            }
-            ReloadStatus::Applied => panic!("expected restart-required reload"),
-        }
+        assert_eq!(reloaded.config.thresholds.battery_low_percent, 12);
+        assert_eq!(reloaded.config.freshness, current.freshness);
+        assert_eq!(reloaded.config.notifications, current.notifications);
+        assert_eq!(reloaded.restart_required, ["freshness", "notifications"]);
+
+        // The pending sections must not block later reloads or be forgotten.
+        next.thresholds.battery_low_percent = 20;
+        let again = reload_runtime_config(&reloaded.config, next);
+        assert_eq!(again.config.thresholds.battery_low_percent, 20);
+        assert_eq!(again.restart_required, ["freshness", "notifications"]);
     }
 }

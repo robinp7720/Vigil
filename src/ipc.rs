@@ -62,6 +62,12 @@ pub enum ControlRequest {
     TimerList,
     /// Clear locally learned routine observations and feedback.
     RoutinesClear,
+    /// Reread the configuration and report the sections that need a restart.
+    ConfigReload {
+        /// Only report pending sections, without applying anything.
+        #[serde(default)]
+        check: bool,
+    },
     ActivityStart {
         id: String,
         label: String,
@@ -179,6 +185,9 @@ pub enum ControlResponse {
     ActionResult {
         success: bool,
         message: Option<String>,
+    },
+    ConfigReload {
+        restart_required: Vec<String>,
     },
     Error {
         message: String,

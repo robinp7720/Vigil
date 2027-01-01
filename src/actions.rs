@@ -16,6 +16,9 @@ use crate::{
     timers::TimerController,
 };
 
+/// Optional settings app from the surrounding desktop.
+pub const SETTINGS_PROGRAM: &str = "shell-settings";
+
 pub trait ActionBackend: Send {
     fn execute_compositor(&mut self, action: CompositorAction) -> Result<()>;
     fn execute_service_command(&mut self, spec: ProcessSpec) -> Result<()>;
@@ -129,6 +132,9 @@ impl<B: ActionBackend> ActionRouter<B> {
             ActionIntent::OpenWindowSearch { output } => {
                 self.backend.launch_process(luma_window_process(&output))
             }
+            ActionIntent::OpenSettings => self
+                .backend
+                .launch_process(ProcessSpec::new(SETTINGS_PROGRAM, [] as [&str; 0])),
             ActionIntent::OpenContextQuery { context, output } => self
                 .backend
                 .launch_process(luma_context_process(context, &output)),

@@ -207,6 +207,7 @@ impl TimerStore {
             ControlRequest::ActivityStart { .. }
             | ControlRequest::ActivityFinish { .. }
             | ControlRequest::RoutinesClear
+            | ControlRequest::ConfigReload { .. }
             | ControlRequest::ContextGet { .. }
             | ControlRequest::ContextExecute { .. }
             | ControlRequest::ControlCenterOpen { .. }

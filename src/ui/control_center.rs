@@ -1287,12 +1287,17 @@ impl ControlCenterView {
         header_date.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let close_button = icon_button("window-close-symbolic", "Close quick settings");
         close_button.add_css_class("control-close");
+        let settings_button = icon_button("emblem-system-symbolic", "Open desktop settings");
+        settings_button.add_css_class("control-close");
+        settings_button
+            .set_visible(glib::find_program_in_path(crate::actions::SETTINGS_PROGRAM).is_some());
         header.append(&back_button);
         let heading_morph = MorphBin::new();
         heading_morph.set_hexpand(true);
         heading_morph.set_child(Some(&title));
         header.append(&heading_morph);
         header.append(&header_date);
+        header.append(&settings_button);
         header.append(&close_button);
         root.append(&header);
 
@@ -1708,6 +1713,19 @@ impl ControlCenterView {
         let motion_for_close_button = motion.clone();
         close_button.connect_clicked(move |_| {
             motion_for_close_button.dismiss();
+        });
+        let motion_for_settings = motion.clone();
+        let sender_for_settings = action_sender.clone();
+        let nav_for_settings = navigation.clone();
+        settings_button.connect_clicked(move |_| {
+            let sender = sender_for_settings.clone();
+            let origin = control_center_origin(nav_for_settings.page.get(), "open-settings");
+            motion_for_settings.dismiss_then(move || {
+                let _ = sender.send(ActionRequest {
+                    origin,
+                    intent: ActionIntent::OpenSettings,
+                });
+            });
         });
         let nav_for_footer = navigation.clone();
         let sender_for_footer = action_sender.clone();
