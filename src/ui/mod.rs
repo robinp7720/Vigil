@@ -413,7 +413,27 @@ fn preview_snapshot(connectors: &[String], scenario: &str, now_epoch: i64) -> cr
                         ..crate::TokenUsage::default()
                     },
                     last_event_at: Some(now_epoch - 60),
-                    ..crate::AiProviderUsage::default()
+                    quotas: vec![
+                        crate::AiQuota {
+                            used_percent: 36,
+                            window_minutes: 300,
+                            resets_at: Some(now_epoch + 2 * 3600),
+                            estimate: crate::AiQuotaEstimate::Available {
+                                remaining_seconds: 4 * 3600,
+                                exhausts_at: now_epoch + 4 * 3600,
+                                sample_seconds: 3600,
+                                used_percent_delta: 16,
+                                lasts_until_reset: Some(true),
+                            },
+                        },
+                        crate::AiQuota {
+                            used_percent: 12,
+                            window_minutes: 10080,
+                            resets_at: Some(now_epoch + 5 * 86400),
+                            estimate: crate::AiQuotaEstimate::Collecting,
+                        },
+                    ],
+                    quota_observed_at: Some(now_epoch - 60),
                 },
             };
         }

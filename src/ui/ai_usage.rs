@@ -19,6 +19,7 @@ pub(super) struct AiUsageView {
     total: gtk::Label,
     date: gtk::Label,
     shares: [gtk::Label; 2],
+    left: [gtk::Label; 2],
     ring: UsageChart,
     providers: [ProviderCard; 2],
     health: gtk::Label,
@@ -56,6 +57,7 @@ impl AiUsageView {
         let date = text("", "ai-caption");
         summary.append(&date);
         let shares = [text("", "ai-share"), text("", "ai-share")];
+        let left = [text("", "ai-caption"), text("", "ai-caption")];
         for (index, name) in ["Codex", "Claude Code"].into_iter().enumerate() {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             row.append(&dots[index]);
@@ -63,7 +65,12 @@ impl AiUsageView {
             name.set_hexpand(true);
             row.append(&name);
             row.append(&shares[index]);
-            summary.append(&row);
+            let provider = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            provider.append(&row);
+            left[index].set_wrap(true);
+            left[index].set_visible(false);
+            provider.append(&left[index]);
+            summary.append(&provider);
         }
         hero.append(&summary);
         root.append(&hero);
@@ -89,6 +96,7 @@ impl AiUsageView {
             total,
             date,
             shares,
+            left,
             ring,
             providers,
             health,
@@ -138,6 +146,9 @@ impl AiUsageView {
                     provider.tokens.total_tokens as f64 * 100.0 / total as f64
                 )
             });
+            let left = quota_left(provider);
+            self.left[index].set_visible(provider.available && !left.is_empty());
+            self.left[index].set_label(&left);
             self.providers[index].update(provider, health);
         }
         let message = match health {
@@ -286,7 +297,7 @@ impl ProviderCard {
         self.quotas.set_visible(usage.available);
         if usage.quotas.is_empty() {
             let note = text(
-                "Time left unavailable · no quota data in local logs",
+                "Time left unavailable · no quota data reported yet",
                 "ai-caption",
             );
             note.set_wrap(true);
@@ -342,6 +353,23 @@ impl ProviderCard {
             self.quotas.append(&group);
         }
     }
+}
+
+fn quota_left(usage: &AiProviderUsage) -> String {
+    usage
+        .quotas
+        .iter()
+        .map(|quota| {
+            let window = quota_window(quota.window_minutes);
+            if quota.estimate == AiQuotaEstimate::ResetDue {
+                format!("{window} reset due")
+            } else {
+                let left = 100_u8.saturating_sub(quota.used_percent);
+                format!("{window} {left}% left")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 struct EstimatePresentation {
@@ -651,29 +679,40 @@ pub(super) fn label(usage: &AiUsageState, health: Option<&SourceHealth>) -> Stri
                 .saturating_add(usage.claude.tokens.total_tokens)
         )
     );
-    if usage.codex.quotas.iter().any(|quota| {
-        matches!(
-            usable_estimate(&quota.estimate, health),
-            AiQuotaEstimate::Exhausted
-        )
-    }) {
-        return format!("{summary} · quota used");
-    }
-    let limiting = usage
-        .codex
-        .quotas
+    let providers = [("Codex", &usage.codex), ("Claude", &usage.claude)];
+    let exhausted = providers
         .iter()
-        .filter_map(|quota| match usable_estimate(&quota.estimate, health) {
-            AiQuotaEstimate::Available {
-                remaining_seconds,
-                lasts_until_reset,
-                ..
-            } if *lasts_until_reset != Some(true) => Some(*remaining_seconds),
-            _ => None,
+        .filter(|(_, provider)| {
+            provider.quotas.iter().any(|quota| {
+                matches!(
+                    usable_estimate(&quota.estimate, health),
+                    AiQuotaEstimate::Exhausted
+                )
+            })
         })
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>();
+    match exhausted.as_slice() {
+        [] => {}
+        [name] => return format!("{summary} · {name} quota used"),
+        _ => return format!("{summary} · quotas used"),
+    }
+    let limiting = providers
+        .iter()
+        .flat_map(|(name, provider)| provider.quotas.iter().map(move |quota| (*name, quota)))
+        .filter_map(
+            |(name, quota)| match usable_estimate(&quota.estimate, health) {
+                AiQuotaEstimate::Available {
+                    remaining_seconds,
+                    lasts_until_reset,
+                    ..
+                } if *lasts_until_reset != Some(true) => Some((*remaining_seconds, name)),
+                _ => None,
+            },
+        )
         .min();
-    if let Some(seconds) = limiting {
-        summary.push_str(&format!(" · ~{}", estimate_duration(seconds)));
+    if let Some((seconds, name)) = limiting {
+        summary.push_str(&format!(" · {name} ~{}", estimate_duration(seconds)));
     }
     summary
 }
@@ -687,10 +726,17 @@ pub(super) fn detail(usage: &AiUsageState, health: Option<&SourceHealth>) -> Str
             format!("{name} · no local session logs")
         });
         for quota in &provider.quotas {
+            let estimate = usable_estimate(&quota.estimate, health);
+            let pace = if matches!(estimate, AiQuotaEstimate::Available { .. }) {
+                " at this pace"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "{} quota: {}",
+                "{} quota: {}% left · {}{pace}",
                 quota_window(quota.window_minutes),
-                estimate_presentation(usable_estimate(&quota.estimate, health)).title
+                100_u8.saturating_sub(quota.used_percent),
+                estimate_presentation(estimate).title
             ));
         }
     }
@@ -760,7 +806,7 @@ mod tests {
                 },
             })
             .collect();
-        assert_eq!(label(&usage, None), "AI 0 · ~1h 0m");
+        assert_eq!(label(&usage, None), "AI 0 · Codex ~1h 0m");
         assert_eq!(
             label(&usage, Some(&SourceHealth::Stale { since_epoch: 1 })),
             "AI 0"
@@ -774,6 +820,63 @@ mod tests {
             }
         }
         assert_eq!(label(&usage, None), "AI 0");
+    }
+
+    fn quota(used_percent: u8, estimate: AiQuotaEstimate) -> crate::AiQuota {
+        crate::AiQuota {
+            used_percent,
+            window_minutes: 300,
+            resets_at: None,
+            estimate,
+        }
+    }
+
+    fn runs_out_in(remaining_seconds: u64) -> AiQuotaEstimate {
+        AiQuotaEstimate::Available {
+            remaining_seconds,
+            exhausts_at: 90000,
+            sample_seconds: 3600,
+            used_percent_delta: 25,
+            lasts_until_reset: Some(false),
+        }
+    }
+
+    #[test]
+    fn bar_names_the_provider_that_runs_out_first() {
+        let mut usage = AiUsageState::default();
+        usage.codex.available = true;
+        usage.claude.available = true;
+        usage.codex.quotas = vec![quota(50, runs_out_in(7200))];
+        usage.claude.quotas = vec![quota(60, runs_out_in(3600))];
+        assert_eq!(label(&usage, None), "AI 0 · Claude ~1h 0m");
+        usage.claude.quotas = vec![quota(100, AiQuotaEstimate::Exhausted)];
+        assert_eq!(label(&usage, None), "AI 0 · Claude quota used");
+        usage.codex.quotas = vec![quota(100, AiQuotaEstimate::Exhausted)];
+        assert_eq!(label(&usage, None), "AI 0 · quotas used");
+    }
+
+    #[test]
+    fn summary_lists_what_is_left_without_trusting_an_expired_window() {
+        let mut provider = AiProviderUsage::default();
+        assert_eq!(quota_left(&provider), "");
+        let mut week = quota(12, AiQuotaEstimate::Stale);
+        week.window_minutes = 10080;
+        provider.quotas = vec![quota(36, AiQuotaEstimate::Collecting), week];
+        assert_eq!(quota_left(&provider), "5 hour 64% left · 7 day 88% left");
+        provider.quotas[0].estimate = AiQuotaEstimate::ResetDue;
+        assert_eq!(quota_left(&provider), "5 hour reset due · 7 day 88% left");
+    }
+
+    #[test]
+    fn tooltip_shows_how_much_of_each_quota_is_left() {
+        let mut usage = AiUsageState::default();
+        usage.codex.available = true;
+        usage.claude.available = true;
+        usage.codex.quotas = vec![quota(43, AiQuotaEstimate::Collecting)];
+        usage.claude.quotas = vec![quota(8, runs_out_in(7200))];
+        let text = detail(&usage, None);
+        assert!(text.contains("5 hour quota: 57% left · Learning your pace"));
+        assert!(text.contains("5 hour quota: 92% left · ≈ 2h 0m left at this pace"));
     }
 
     #[test]

@@ -1,9 +1,11 @@
-//! Local, incremental usage accounting. No credentials, network requests, or prompt storage.
+//! Local, incremental usage accounting. Vigil reads no credentials, sends no network
+//! requests, and stores no prompts. Claude Code refreshes its own plan limits on request.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -14,6 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use gtk4::glib::DateTime;
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::SourceSupervisor;
@@ -30,6 +33,10 @@ const ESTIMATE_MAX_AGE_SECONDS: i64 = 900;
 const ESTIMATE_MIN_PERCENT_CHANGE: u8 = 2;
 // Concurrent requests can report the same reset with a one-second difference.
 const RESET_TOLERANCE_SECONDS: u64 = 60;
+// Often enough to keep estimates fresh while Claude is in use, rare when idle.
+const CLAUDE_REFRESH_SECONDS: i64 = 300;
+const CLAUDE_IDLE_REFRESH_SECONDS: i64 = 1800;
+const CLAUDE_REFRESH_TIMEOUT: Duration = Duration::from_secs(20);
 
 type QuotaHistory = BTreeMap<(i64, u64, Option<i64>), u8>;
 
@@ -53,9 +60,94 @@ struct LogUsage {
     quota_history: QuotaHistory,
 }
 
+/// The plan limits Claude Code caches in its state file whenever it fetches them.
+struct ClaudeLimits {
+    path: PathBuf,
+    version: Option<(u64, SystemTime)>,
+    report: Option<(i64, Vec<AiQuota>)>,
+    // The file only holds the latest report; estimates need the previous ones.
+    history: QuotaHistory,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeState {
+    oauth_account: Option<ClaudeAccount>,
+    cached_usage_utilization: Option<ClaudeUtilization>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeAccount {
+    account_uuid: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeUtilization {
+    fetched_at_ms: i64,
+    account_uuid: Option<String>,
+    utilization: Value,
+}
+
+impl ClaudeLimits {
+    /// Keeps the last report when the file is missing, unreadable, or unchanged.
+    fn refresh(&mut self) {
+        let Ok(metadata) = fs::metadata(&self.path) else {
+            return;
+        };
+        let version = metadata
+            .modified()
+            .ok()
+            .map(|modified| (metadata.ino(), modified));
+        if version.is_some() && version == self.version {
+            return;
+        }
+        let Some(state) = fs::read(&self.path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ClaudeState>(&bytes).ok())
+        else {
+            return;
+        };
+        self.version = version;
+        let account = state.oauth_account.and_then(|account| account.account_uuid);
+        self.report = state
+            .cached_usage_utilization
+            .filter(|usage| account.is_none() || usage.account_uuid == account)
+            .map(|usage| {
+                let quotas = [("five_hour", 300), ("seven_day", 10080)]
+                    .into_iter()
+                    .filter_map(|(key, window_minutes)| {
+                        let value = &usage.utilization[key];
+                        Some(AiQuota {
+                            used_percent: value["utilization"].as_f64()?.clamp(0.0, 100.0).round()
+                                as u8,
+                            window_minutes,
+                            resets_at: value["resets_at"]
+                                .as_str()
+                                .and_then(|reset| DateTime::from_iso8601(reset, None).ok())
+                                .map(|reset| reset.to_unix()),
+                            estimate: AiQuotaEstimate::default(),
+                        })
+                    })
+                    .collect();
+                (usage.fetched_at_ms / 1000, quotas)
+            });
+        if let Some((observed, quotas)) = &self.report {
+            for quota in quotas {
+                self.history.insert(
+                    (*observed, quota.window_minutes, quota.resets_at),
+                    quota.used_percent,
+                );
+            }
+        }
+    }
+}
+
 pub struct AiUsageReader {
     codex_home: PathBuf,
     claude_home: PathBuf,
+    claude_limits: ClaudeLimits,
     day_start: i64,
     logs: BTreeMap<PathBuf, LogUsage>,
 }
@@ -66,15 +158,22 @@ impl Default for AiUsageReader {
         Self::new(
             configured_home("CODEX_HOME", home.join(".codex")),
             configured_home("CLAUDE_CONFIG_DIR", home.join(".claude")),
+            configured_home("CLAUDE_CONFIG_DIR", home).join(".claude.json"),
         )
     }
 }
 
 impl AiUsageReader {
-    pub fn new(codex_home: PathBuf, claude_home: PathBuf) -> Self {
+    pub fn new(codex_home: PathBuf, claude_home: PathBuf, claude_state: PathBuf) -> Self {
         Self {
             codex_home,
             claude_home,
+            claude_limits: ClaudeLimits {
+                path: claude_state,
+                version: None,
+                report: None,
+                history: QuotaHistory::new(),
+            },
             day_start: 0,
             logs: BTreeMap::new(),
         }
@@ -143,9 +242,7 @@ impl AiUsageReader {
                 state.quota_observed_at = Some(*observed);
                 state.quotas = quotas.clone();
             }
-            log.quota_history.retain(|(epoch, _, _), _| {
-                *epoch >= now - ESTIMATE_LOOKBACK_SECONDS - ESTIMATE_MAX_AGE_SECONDS
-            });
+            prune_history(&mut log.quota_history, now);
             for (key, percent) in &log.quota_history {
                 let previous = quota_history.entry(*key).or_default();
                 *previous = (*previous).max(*percent);
@@ -160,6 +257,17 @@ impl AiUsageReader {
         for usage in codex_events.values().chain(claude_messages.values()) {
             state.tokens.add(*usage);
         }
+        if matches!(provider, Provider::Claude) {
+            self.claude_limits.refresh();
+            prune_history(&mut self.claude_limits.history, now);
+            quota_history.extend(&self.claude_limits.history);
+            if let Some((observed, quotas)) = &self.claude_limits.report
+                && *observed <= now
+            {
+                state.quota_observed_at = Some(*observed);
+                state.quotas = quotas.clone();
+            }
+        }
         if let Some(observed) = state.quota_observed_at {
             for quota in &mut state.quotas {
                 quota.estimate = estimate_quota(quota, observed, now, &quota_history);
@@ -167,6 +275,12 @@ impl AiUsageReader {
         }
         Ok(state)
     }
+}
+
+fn prune_history(history: &mut QuotaHistory, now: i64) {
+    history.retain(|(epoch, _, _), _| {
+        *epoch >= now - ESTIMATE_LOOKBACK_SECONDS - ESTIMATE_MAX_AGE_SECONDS
+    });
 }
 
 fn configured_home(variable: &str, fallback: PathBuf) -> PathBuf {
@@ -479,6 +593,46 @@ pub fn read_ai_usage() -> Result<AiUsageState> {
     AiUsageReader::default().snapshot(current_epoch())
 }
 
+fn claude_refresh_due(usage: &AiProviderUsage, last_attempt: Option<i64>, now: i64) -> bool {
+    let waited = |since: Option<i64>, seconds| since.is_none_or(|since| now - since >= seconds);
+    let Some(observed) = usage.quota_observed_at else {
+        // API-key accounts have no plan limits to report.
+        return usage.available && waited(last_attempt, CLAUDE_IDLE_REFRESH_SECONDS);
+    };
+    let changed = usage.last_event_at.is_some_and(|event| event > observed)
+        || usage
+            .quotas
+            .iter()
+            .any(|quota| quota.resets_at.is_some_and(|reset| reset <= now));
+    usage.available
+        && waited(last_attempt, CLAUDE_REFRESH_SECONDS)
+        && waited(
+            Some(observed),
+            if changed {
+                CLAUDE_REFRESH_SECONDS
+            } else {
+                CLAUDE_IDLE_REFRESH_SECONDS
+            },
+        )
+}
+
+/// `/usage` is answered without a model request and updates the cache Vigil reads.
+fn refresh_claude_limits(cancelled: &AtomicBool) {
+    // Best effort: on failure the card keeps the last report and its timestamp.
+    let _ = crate::process::output(
+        Command::new("claude").args([
+            "-p",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--setting-sources",
+            "",
+            "/usage",
+        ]),
+        CLAUDE_REFRESH_TIMEOUT,
+        Some(cancelled),
+    );
+}
+
 fn current_epoch() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -491,14 +645,21 @@ pub fn spawn_ai_usage_source(
     cancelled: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
     let mut reader = AiUsageReader::default();
+    let mut last_refresh = None;
     SourceSupervisor::spawn(cancelled.clone(), POLL_INTERVAL, move || {
-        match reader.snapshot(current_epoch()) {
+        let now = current_epoch();
+        match reader.snapshot(now) {
             Ok(usage) => {
+                let refresh = claude_refresh_due(&usage.claude, last_refresh, now);
                 if sender
                     .send(StateUpdate::System(SystemUpdate::AiUsage(usage)))
                     .is_err()
                 {
                     cancelled.store(true, Ordering::Relaxed);
+                }
+                if refresh {
+                    last_refresh = Some(now);
+                    refresh_claude_limits(&cancelled);
                 }
                 Ok(true)
             }
@@ -728,7 +889,142 @@ mod tests {
     }
 
     fn reader(root: &Path) -> AiUsageReader {
-        AiUsageReader::new(root.join("codex"), root.join("claude"))
+        AiUsageReader::new(
+            root.join("codex"),
+            root.join("claude"),
+            root.join("claude.json"),
+        )
+    }
+
+    fn write_claude_limits(root: &Path, fetched: i64, session: f64, week: f64, resets: i64) {
+        fs::create_dir_all(root.join("claude/projects")).unwrap();
+        // Claude Code replaces this file instead of writing it in place.
+        let replacement = root.join("claude.json.tmp");
+        fs::write(
+            &replacement,
+            json!({
+                "oauthAccount": {"accountUuid": "account-1"},
+                "cachedUsageUtilization": {
+                    "fetchedAtMs": fetched * 1000,
+                    "accountUuid": "account-1",
+                    "utilization": {
+                        "five_hour": {"utilization": session, "resets_at": stamp(resets)},
+                        "seven_day": {"utilization": week, "resets_at": null},
+                        "seven_day_opus": null
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::rename(replacement, root.join("claude.json")).unwrap();
+    }
+
+    #[test]
+    fn claude_limits_come_from_the_claude_code_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, now) = today();
+        write_claude_limits(temp.path(), now - 30, 7.4, 2.0, now + 7200);
+        let claude = reader(temp.path()).snapshot(now).unwrap().claude;
+        assert_eq!(claude.quota_observed_at, Some(now - 30));
+        let limits = claude
+            .quotas
+            .iter()
+            .map(|quota| (quota.window_minutes, quota.used_percent, quota.resets_at))
+            .collect::<Vec<_>>();
+        assert_eq!(limits, [(300, 7, Some(now + 7200)), (10080, 2, None)]);
+    }
+
+    #[test]
+    fn claude_estimate_uses_successive_cache_reports_across_midnight() {
+        let temp = tempfile::tempdir().unwrap();
+        let (start, _) = today();
+        let (first, last) = (start - 900, start + 900);
+        let mut reader = reader(temp.path());
+        write_claude_limits(temp.path(), first, 20.0, 2.0, last + 86400);
+        reader.snapshot(first).unwrap();
+        write_claude_limits(temp.path(), last, 30.0, 2.0, last + 86400);
+        let claude = reader.snapshot(last).unwrap().claude;
+        assert!(matches!(
+            claude.quotas[0].estimate,
+            AiQuotaEstimate::Available {
+                sample_seconds: 1800,
+                used_percent_delta: 10,
+                remaining_seconds: 12600,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn claude_limits_from_another_account_are_ignored() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, now) = today();
+        write_claude_limits(temp.path(), now, 7.0, 2.0, now + 7200);
+        let path = temp.path().join("claude.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        state["oauthAccount"]["accountUuid"] = json!("account-2");
+        fs::write(&path, state.to_string()).unwrap();
+        let claude = reader(temp.path()).snapshot(now).unwrap().claude;
+        assert!(claude.quotas.is_empty());
+        assert_eq!(claude.quota_observed_at, None);
+    }
+
+    #[test]
+    fn an_unreadable_claude_cache_keeps_the_last_report_and_token_usage() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, now) = today();
+        let mut reader = reader(temp.path());
+        write_claude_limits(temp.path(), now, 7.0, 2.0, now + 7200);
+        reader.snapshot(now).unwrap();
+        fs::write(temp.path().join("claude.json"), "{\"broken").unwrap();
+        let claude = reader.snapshot(now + 15).unwrap().claude;
+        assert!(claude.available);
+        assert_eq!(claude.quotas[0].used_percent, 7);
+    }
+
+    #[test]
+    fn claude_limits_refresh_only_when_they_may_have_changed() {
+        let now = 100_000;
+        let report = |age: i64, last_event_at, resets_at| AiProviderUsage {
+            available: true,
+            last_event_at,
+            quotas: vec![AiQuota {
+                used_percent: 10,
+                window_minutes: 300,
+                resets_at,
+                estimate: AiQuotaEstimate::default(),
+            }],
+            quota_observed_at: Some(now - age),
+            ..AiProviderUsage::default()
+        };
+        let later = Some(now + 7200);
+        let active = report(300, Some(now), later);
+        assert!(claude_refresh_due(&active, None, now));
+        assert!(!claude_refresh_due(&active, Some(now - 299), now));
+        assert!(claude_refresh_due(&active, Some(now - 300), now));
+        assert!(!claude_refresh_due(
+            &report(299, Some(now), later),
+            None,
+            now
+        ));
+        // Idle: nothing used here since the report, so only check occasionally.
+        let idle = Some(now - 1700);
+        assert!(!claude_refresh_due(&report(1700, idle, later), None, now));
+        assert!(claude_refresh_due(&report(1800, idle, later), None, now));
+        assert!(claude_refresh_due(
+            &report(300, None, Some(now - 1)),
+            None,
+            now
+        ));
+        // No report may mean there is no subscription; do not keep asking.
+        let unknown = AiProviderUsage {
+            available: true,
+            ..AiProviderUsage::default()
+        };
+        assert!(claude_refresh_due(&unknown, None, now));
+        assert!(!claude_refresh_due(&unknown, Some(now - 1799), now));
+        assert!(!claude_refresh_due(&AiProviderUsage::default(), None, now));
     }
 
     #[test]

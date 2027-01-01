@@ -71,6 +71,12 @@ leaving the battery, so charging and idle periods appear as gaps. Vigil imports
 available UPower history at startup for a single system battery. It keeps live
 samples in memory and hides graphs with no readings.
 
+Open AI Usage to see today's Codex and Claude Code tokens and how much of each
+plan limit is left. Codex limits come from its session logs. Claude limits come
+from the cache Claude Code keeps in `~/.claude.json`. Vigil runs `claude -p
+/usage` to refresh it, at most every five minutes while Claude is in use and
+every half hour otherwise. This uses no tokens.
+
 ```sh
 vigil control-center toggle
 vigil control-center open --context cast
